@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Administration</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=20261220-3">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.0/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script src="auth-ui.js"></script>
+</head>
+<body>
+<div id="app"></div>
+<script>
+const $ = s => document.querySelector(s);
+const sb = supabase.createClient(CFG.URL, CFG.KEY);
+const today = (d = new Date()) => {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fr = s => s ? new Date(s + 'T12:00:00').toLocaleDateString('fr-FR') : '-';
+let rows = [], q = '';
+let bootToken = 0;
+
+const state = p => p.status !== 'active' ? 'Suspendu' : (p.expires_at && p.expires_at < today() ? 'Expiré' : 'Actif');
+
+function login(msg){
+  $('#app').innerHTML = `<div class="auth"><h1>Administration</h1>
+    <form id="admin-login" novalidate>
+      <label for="e">E-mail</label><input id="e" type="email" autocomplete="email">
+      ${AuthUI.passwordField('w', 'Mot de passe', 'current-password')}
+      <div class="btns"><button class="p" id="go" type="submit">Se connecter</button></div>
+      <p class="auth-message" id="m" role="status" hidden></p>
+    </form></div>`;
+  AuthUI.bindPasswordToggles($('#app'));
+  if (msg) AuthUI.showMessage($('#m'), msg, 'error');
+  $('#admin-login').onsubmit = async event => {
+    event.preventDefault();
+    const button = $('#go');
+    button.disabled = true;
+    AuthUI.showMessage($('#m'), 'Veuillez patienter…', 'info');
+    try {
+      const { error } = await sb.auth.signInWithPassword({ email: $('#e').value.trim(), password: $('#w').value });
+      if (error) AuthUI.showMessage($('#m'), AuthUI.frenchAuthError(error), 'error');
+    } catch (error) {
+      AuthUI.showMessage($('#m'), AuthUI.frenchAuthError(error), 'error');
+    } finally { button.disabled = false; }
+  };
+}
+
+async function boot(){
+  const token = ++bootToken;
+  try {
+    const { data: { session }, error: sessionError } = await sb.auth.getSession();
+    if (sessionError) throw sessionError;
+    if (token !== bootToken) return;
+    if (!session) return login();
+
+    const { data: me, error: profileError } = await sb.from('profiles').select('is_admin').eq('id', session.user.id).single();
+    if (profileError) throw profileError;
+    if (!me || !me.is_admin) { await sb.auth.signOut(); return login('Accès réservé à l’administrateur.'); }
+
+    const { data, error: listError } = await sb.from('profiles').select('*').order('created_at', { ascending: false });
+    if (listError) throw listError;
+    if (token !== bootToken) return;
+    rows = data || []; draw();
+  } catch (error) {
+    if (token !== bootToken) return;
+    const code = error?.code ? ` (${error.code})` : '';
+    const detail = error?.message || 'Erreur inconnue.';
+    const message = error?.code === 'PGRST116'
+      ? 'Aucun profil n’est associé à ce compte. Vérifiez que le profil administrateur existe dans la table profiles.'
+      : `Chargement impossible${code} : ${detail}`;
+    login(message);
+  }
+}
+sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_IN' || ev === 'SIGNED_OUT') boot(); });
+boot();
+
+async function upd(id, patch){
+  const current = rows.find(r => r.id === id);
+  if (!current) return;
+  const p = { ...current, ...patch };
+  try {
+    const { error } = await sb.rpc('admin_set_subscription', { p_user: id, p_status: p.status, p_plan: p.plan, p_expires: p.expires_at });
+    if (error) throw error;
+    Object.assign(current, patch); draw();
+  } catch (error) {
+    alert(AuthUI.frenchAuthError(error));
+  }
+}
+function addMonths(p, n){
+  const todayDate = today();
+  const start = p.expires_at && p.expires_at >= todayDate ? p.expires_at : todayDate;
+  const [year, month, day] = start.split('-').map(Number);
+  const targetMonthIndex = month - 1 + n;
+  const targetYear = year + Math.floor(targetMonthIndex / 12);
+  const targetMonth = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+  const targetDay = Math.min(day, lastDay);
+  return `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}-${String(targetDay).padStart(2, '0')}`;
+}
+
+function draw(){
+  const c = k => rows.filter(p => state(p) === k).length;
+  const cutoffDate = new Date();
+  cutoffDate.setDate(cutoffDate.getDate() + 7);
+  const soon = rows.filter(p => state(p) === 'Actif' && p.expires_at && p.expires_at <= today(cutoffDate)).length;
+  const query = q.toLowerCase();
+  const list = rows.filter(p => !query || [p.full_name, p.company, p.email, p.phone].join(' ').toLowerCase().includes(query));
+  $('#app').innerHTML = `<header><h1>Propriétaires inscrits</h1><nav><button id="lo">Déconnexion</button></nav></header><main>
+  <div class="kpis"><div class="kpi">Inscrits<b>${rows.length}</b></div><div class="kpi">Actifs<b>${c('Actif')}</b></div><div class="kpi">Expirent sous 7 jours<b>${soon}</b></div><div class="kpi">Expirés<b>${c('Expiré')}</b></div><div class="kpi">Suspendus<b>${c('Suspendu')}</b></div></div>
+  <div class="bar"><label>Rechercher<input id="q" value="${esc(q)}" placeholder="Nom, société ou e-mail"></label></div>
+  <div class="tw"><table><tr><th>Propriétaire</th><th>Téléphone</th><th>Inscrit le</th><th>Formule</th><th>Statut</th><th>Expire le</th><th>Actions</th></tr>
+  ${list.map(p => `<tr><td>${esc(p.full_name || '-')}${p.company ? '<br><span class="note">' + esc(p.company) + '</span>' : ''}<br><span class="note">${esc(p.email)}</span></td>
+  <td>${esc(p.phone || '-')}</td>
+  <td>${fr(p.created_at && p.created_at.slice(0, 10))}</td>
+  <td><select data-id="${p.id}" data-f="plan">${['essai', 'mensuel', 'annuel'].map(x => `<option ${x === p.plan ? 'selected' : ''}>${x}</option>`).join('')}</select></td>
+  <td><span class="b ${state(p)}">${state(p)}</span></td>
+  <td><input type="date" data-id="${p.id}" data-f="expires_at" value="${p.expires_at || ''}"></td>
+  <td><div class="btns" style="margin:0"><button class="sm p" data-id="${p.id}" data-a="m1">+1 mois</button><button class="sm p" data-id="${p.id}" data-a="m12">+12 mois</button>
+  <button class="sm" data-id="${p.id}" data-a="tog">${p.status === 'active' ? 'Suspendre' : 'Réactiver'}</button></div></td></tr>`).join('') || '<tr><td colspan="7">Aucun résultat.</td></tr>'}</table></div></main>`;
+  $('#lo').onclick = () => sb.auth.signOut();
+  $('#q').oninput = e => { q = e.target.value; const pos = q.length; draw(); const i = $('#q'); i.focus(); i.setSelectionRange(pos, pos); };
+  document.querySelectorAll('[data-f]').forEach(el => el.onchange = () => upd(el.dataset.id, { [el.dataset.f]: el.value || null }));
+  document.querySelectorAll('[data-a]').forEach(b => b.onclick = () => {
+    const p = rows.find(r => r.id === b.dataset.id), a = b.dataset.a;
+    if (a === 'm1') upd(p.id, { status: 'active', plan: 'mensuel', expires_at: addMonths(p, 1) });
+    if (a === 'm12') upd(p.id, { status: 'active', plan: 'annuel', expires_at: addMonths(p, 12) });
+    if (a === 'tog') upd(p.id, { status: p.status === 'active' ? 'suspended' : 'active' });
+  });
+}
+</script>
+</body>
+</html>

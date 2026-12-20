@@ -1,0 +1,59 @@
+:root{--bg:#e9eeec;--ink:#14211f;--mute:#5b6b68;--line:#c9d3d0;--acc:#0f5c4d;--bad:#b3261e;--warn:#9a5b00;--card:#fff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Bricolage Grotesque",system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;align-items:center;max-width:1100px;margin:auto;padding:18px 20px 6px}
+nav{display:flex;flex-wrap:wrap;gap:6px}
+main{max-width:1100px;margin:auto;padding:12px 20px 48px}
+h1{margin:0 0 4px;font-size:1.8rem;font-weight:800;letter-spacing:-.02em}
+h3{margin:0 0 10px}
+.note{font-size:.82rem;color:var(--mute)}
+.warn{max-width:1100px;margin:6px auto;padding:8px 20px;color:var(--warn);font-weight:600}
+.auth{max-width:420px;margin:8vh auto;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+label{display:block;font-size:.85rem;color:var(--mute);margin-bottom:8px}
+input,select,textarea{width:100%;margin-top:2px;padding:9px 10px;border:1px solid var(--line);border-radius:6px;font:inherit;color:var(--ink);background:#fff}
+select[data-f="plan"]{width:94px;min-width:94px}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+button{font:inherit;font-weight:600;padding:8px 12px;border-radius:6px;border:1px solid var(--acc);background:#fff;color:var(--acc);cursor:pointer}
+button.p,button.on{background:var(--acc);color:#fff}
+button.sm{padding:4px 8px;font-size:.82rem}
+.btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+.full{grid-column:1/-1}
+@media(max-width:640px){.g{grid-template-columns:1fr}}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.kpi b{display:block;font-size:1.35rem}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:end;margin-bottom:12px}
+.bar label{margin:0}
+.tw{overflow-x:auto}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);font-size:.92rem;vertical-align:middle}
+th{color:var(--mute);font-weight:600}
+.b{display:inline-block;padding:2px 9px;border-radius:99px;font-size:.8rem;font-weight:700;border:1px solid}
+.Payé,.Actif{color:var(--acc)}
+.Partiel,.Àvenir{color:var(--warn)}
+.Enretard,.Expiré,.Suspendu{color:var(--bad)}
+dialog{border:1px solid var(--line);border-radius:10px;padding:20px;max-width:560px;width:92vw}
+dialog::backdrop{background:rgba(20,33,31,.45)}
+.prev{max-height:60px;max-width:180px;display:block;margin:4px 0;border:1px dashed var(--line)}
+
+.auth-tabs{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin:18px 0 14px}
+.auth-tabs button[aria-selected="true"]{background:var(--acc);color:#fff}
+.auth form>label,.auth .password-field>label{margin-top:8px}
+.password-control{display:flex;gap:6px;align-items:stretch}
+.password-control input{min-width:0}
+.password-toggle{flex:0 0 auto;min-width:88px;padding:7px 10px}
+.password-toggle:focus-visible,.auth-link:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+.auth-submit,.auth-resend{width:100%;margin-top:10px}
+.auth-link{border:0;background:transparent;padding:4px 0;color:var(--acc);text-decoration:underline}
+.auth-message{margin:12px 0 0;padding:9px 10px;border-radius:6px;font-size:.9rem}
+.auth-message-error{color:var(--bad);background:#fff1f0}
+.auth-message-success{color:var(--acc);background:#edf7f4}
+.auth-message-info{color:var(--mute);background:var(--bg)}
+.auth-message-info::before{content:"";display:inline-block;width:12px;height:12px;margin-right:8px;vertical-align:-1px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:auth-spinner .7s linear infinite}
+@keyframes auth-spinner{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.auth-message-info::before{animation-duration:1.5s}}
+.auth-resend{border-color:var(--line)}
+.auth button:disabled{opacity:.6;cursor:wait}
+@media(max-width:420px){.auth{margin:4vh 12px;padding:18px}.password-toggle{min-width:78px;padding-inline:7px}}

@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gestion des loyers</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css?v=20261220-3">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.0/dist/umd/supabase.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="config.js"></script>
+<script src="auth-ui.js"></script>
+</head>
+<body>
+<div id="app"></div>
+<dialog id="dlg"></dialog>
+<script>
+const $ = s => document.querySelector(s);
+const sb = supabase.createClient(CFG.URL, CFG.KEY);
+const dateKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const today = () => dateKey(new Date());
+const S = { tab: 'dash', month: today().slice(0, 7), building: '', status: '', t: [], pay: [] };
+let authMode = 'login', authEmail = '', recoveryMode = false;
+let bootToken = 0;
+let locationAuthError = AuthUI.errorFromLocation();
+if (locationAuthError) AuthUI.cleanAuthUrl();
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt = (n, d) => Number(n || 0).toLocaleString('fr-FR').replace(/[\u202f\u00a0]/g, ' ') + ' ' + (d || '');
+const frDate = s => s ? new Date(s + 'T12:00:00').toLocaleDateString('fr-FR', {day:'numeric', month:'long', year:'numeric'}) : '-';
+const frMois = s => s ? new Date(s + '-01T12:00:00').toLocaleDateString('fr-FR', {month:'long', year:'numeric'}) : '-';
+const authRedirectTo = () => window.location.protocol === 'file:' ? null : window.location.origin + window.location.pathname;
+const daysUntil = s => {
+  if (!s) return null;
+  const [year, month, day] = s.split('-').map(Number);
+  const target = Date.UTC(year, month - 1, day);
+  const now = new Date();
+  const current = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  return Math.round((target - current) / 864e5);
+};
+const openDlg = html => { $('#dlg').innerHTML = html; $('#dlg').showModal(); };
+
+/* ---------- Montant en lettres ---------- */
+const U = ['zéro','un','deux','trois','quatre','cinq','six','sept','huit','neuf','dix','onze','douze','treize','quatorze','quinze','seize','dix-sept','dix-huit','dix-neuf'];
+const T = ['','','vingt','trente','quarante','cinquante','soixante'];
+function b100(n){ if (n < 20) return U[n]; const d = Math.floor(n/10), r = n % 10;
+  if (d < 7) return T[d] + (r == 1 ? ' et un' : r ? '-' + U[r] : '');
+  if (d == 7) return 'soixante' + (r == 1 ? ' et onze' : '-' + U[10 + r]);
+  if (d == 8) return 'quatre-vingt' + (r ? '-' + U[r] : 's');
+  return 'quatre-vingt-' + U[10 + r]; }
+function b1000(n){ const c = Math.floor(n/100), r = n % 100; let s = '';
+  if (c) s = (c > 1 ? U[c] + ' ' : '') + 'cent' + (c > 1 && !r ? 's' : '');
+  if (r) s += (s ? ' ' : '') + b100(r); return s; }
+function words(n){ n = Math.round(n); if (!n) return 'zéro';
+  const m = Math.floor(n/1e6), k = Math.floor(n % 1e6 / 1000), r = n % 1000, s = [];
+  if (m) s.push(b1000(m) + ' million' + (m > 1 ? 's' : ''));
+  if (k) s.push(k == 1 ? 'mille' : b1000(k).replace(/(cent|vingt)s$/, '$1') + ' mille');
+  if (r) s.push(b1000(r)); return s.join(' '); }
+
+/* ---------- Connexion / inscription ---------- */
+function authView(mode = authMode, initialMessage = ''){
+  authMode = mode;
+  const registering = mode === 'signup';
+  const message = initialMessage || (mode === 'login' && locationAuthError ? AuthUI.frenchAuthError(locationAuthError) : '');
+  locationAuthError = null;
+  $('#app').innerHTML = `<div class="auth"><h1>Gestion des loyers</h1>
+  <p class="note">Suivez vos loyers et envoyez vos reçus. Essai gratuit de 14 jours.</p>
+  <div class="auth-tabs" role="tablist" aria-label="Authentification">
+    <button type="button" role="tab" data-mode="login" aria-selected="${!registering}">Connexion</button>
+    <button type="button" role="tab" data-mode="signup" aria-selected="${registering}">Inscription</button>
+  </div>
+  <form id="auth-form" novalidate>
+    ${registering ? `<label for="an">Nom complet</label><input id="an" autocomplete="name">
+    <label for="ac">Société (facultatif)</label><input id="ac" autocomplete="organization">
+    <label for="aphone">Téléphone (facultatif)</label><input id="aphone" type="tel" autocomplete="tel" inputmode="tel">` : ''}
+    <label for="ae">E-mail</label><input id="ae" type="email" autocomplete="email" value="${esc(authEmail)}">
+    ${AuthUI.passwordField('ap', 'Mot de passe' + (registering ? ' (8 caractères minimum)' : ''), registering ? 'new-password' : 'current-password')}
+    ${registering ? AuthUI.passwordField('acp', 'Confirmer le mot de passe', 'new-password') : ''}
+    ${registering ? '' : '<button type="button" class="auth-link" id="forgot">Mot de passe oublié ?</button>'}
+    <button class="p auth-submit" id="auth-submit" type="submit">${registering ? 'Créer un compte' : 'Se connecter'}</button>
+    <button class="auth-resend" id="resend" type="button" hidden>Renvoyer l’e-mail de confirmation</button>
+    <p id="auth-message" class="auth-message" role="status" hidden></p>
+  </form>
+  </div>`;
+  const root = $('#app'), form = $('#auth-form'), status = $('#auth-message');
+  AuthUI.bindPasswordToggles(root);
+  root.querySelectorAll('[data-mode]').forEach(button => button.onclick = () => {
+    authEmail = $('#ae')?.value.trim() || authEmail;
+    authView(button.dataset.mode);
+  });
+  const setBusy = (busy, message = 'Veuillez patienter…') => {
+    root.querySelectorAll('button').forEach(button => { button.disabled = busy; });
+    if (busy) AuthUI.showMessage(status, message, 'info');
+  };
+  const showError = error => {
+    AuthUI.showMessage(status, AuthUI.frenchAuthError(error), 'error');
+    $('#resend').hidden = !(String(error?.code || '').toLowerCase() === 'email_not_confirmed'
+      || /email not confirmed/i.test(String(error?.message || '')));
+  };
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const email = $('#ae').value.trim(), password = $('#ap').value;
+    authEmail = email;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      AuthUI.showMessage(status, 'Adresse e-mail invalide.', 'error'); return;
+    }
+    if (registering) {
+      if (!$('#an').value.trim()) { AuthUI.showMessage(status, 'Le nom complet est obligatoire.', 'error'); return; }
+      if (password.length < 8) { AuthUI.showMessage(status, 'Mot de passe trop faible (8 caractères minimum).', 'error'); return; }
+      if (password !== $('#acp').value) { AuthUI.showMessage(status, 'Les mots de passe ne correspondent pas.', 'error'); return; }
+    }
+    setBusy(true, registering ? 'Vérification des informations et création du compte…' : 'Vérification de vos identifiants…');
+    try {
+      if (registering) {
+        const { data, error } = await sb.auth.signUp({
+          email, password,
+          options: { data: {
+            full_name: $('#an').value.trim(),
+            company: $('#ac').value.trim(),
+            phone: $('#aphone').value.trim()
+          } }
+        });
+        if (error) showError(error);
+        else if (Array.isArray(data.user?.identities) && data.user.identities.length === 0) {
+          showError({ code: 'user_already_exists' });
+        } else {
+          AuthUI.showMessage(status, 'Compte créé. Si un e-mail de confirmation vous a été envoyé, cliquez sur le lien qu’il contient, puis connectez-vous.', 'success');
+        }
+      } else {
+        const { error } = await sb.auth.signInWithPassword({ email, password });
+        if (error) showError(error);
+      }
+    } catch (error) { showError(error); }
+    finally { root.querySelectorAll('button').forEach(button => { button.disabled = false; }); }
+  };
+  $('#resend').onclick = async () => {
+    const email = $('#ae').value.trim();
+    setBusy(true, 'Envoi de l’e-mail de confirmation…');
+    try {
+      const { error } = await sb.auth.resend({ type: 'signup', email });
+      if (error) showError(error);
+      else AuthUI.showMessage(status, 'E-mail de confirmation renvoyé. Consultez votre boîte de réception.', 'success');
+    } catch (error) { showError(error); }
+    finally { root.querySelectorAll('button').forEach(button => { button.disabled = false; }); }
+  };
+  $('#forgot')?.addEventListener('click', async () => {
+    const email = $('#ae').value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      AuthUI.showMessage(status, 'Saisissez une adresse e-mail valide pour recevoir un lien de réinitialisation.', 'error'); return;
+    }
+    const redirectTo = authRedirectTo();
+    if (!redirectTo) {
+      AuthUI.showMessage(status, 'Ouvrez l’application depuis une adresse http:// ou https:// avant de demander un lien de réinitialisation.', 'error'); return;
+    }
+    setBusy(true, 'Envoi du lien de réinitialisation…');
+    try {
+      const { error } = await sb.auth.resetPasswordForEmail(email, {
+        redirectTo
+      });
+      if (error) showError(error);
+      else AuthUI.showMessage(status, 'Si un compte est associé à cette adresse, un e-mail de réinitialisation va vous être envoyé.', 'success');
+    } catch (error) { showError(error); }
+    finally { root.querySelectorAll('button').forEach(button => { button.disabled = false; }); }
+  });
+  if (message) AuthUI.showMessage(status, message, 'error');
+}
+
+function passwordRecoveryView(){
+  $('#app').innerHTML = `<div class="auth"><h1>Nouveau mot de passe</h1>
+    <p class="note">Choisissez un nouveau mot de passe d’au moins 8 caractères.</p>
+    <form id="recovery-form" novalidate>
+      ${AuthUI.passwordField('new-password', 'Nouveau mot de passe (8 caractères minimum)', 'new-password')}
+      <button class="p auth-submit" type="submit">Enregistrer le mot de passe</button>
+      <p id="recovery-message" class="auth-message" role="status" hidden></p>
+    </form></div>`;
+  AuthUI.bindPasswordToggles($('#app'));
+  $('#recovery-form').onsubmit = async event => {
+    event.preventDefault();
+    const password = $('#new-password').value, status = $('#recovery-message'), button = event.currentTarget.querySelector('button[type="submit"]');
+    if (password.length < 8) { AuthUI.showMessage(status, 'Mot de passe trop faible (8 caractères minimum).', 'error'); return; }
+    button.disabled = true;
+    AuthUI.showMessage(status, 'Veuillez patienter…', 'info');
+    try {
+      const { error } = await sb.auth.updateUser({ password });
+      if (error) { AuthUI.showMessage(status, AuthUI.frenchAuthError(error), 'error'); button.disabled = false; return; }
+      AuthUI.showMessage(status, 'Mot de passe modifié avec succès.', 'success');
+      const next = document.createElement('button');
+      next.type = 'button'; next.className = 'p auth-submit'; next.textContent = 'Continuer';
+      next.onclick = () => { recoveryMode = false; boot(); };
+      event.currentTarget.append(next);
+    } catch (error) {
+      AuthUI.showMessage(status, AuthUI.frenchAuthError(error), 'error');
+      button.disabled = false;
+    }
+  };
+}
+
+/* ---------- Chargement des données ---------- */
+function loadingView(message = 'Vérification de votre session…'){
+  $('#app').innerHTML = `<div class="auth"><h1>Gestion des loyers</h1><p class="auth-message auth-message-info" role="status">${esc(message)}</p></div>`;
+}
+async function boot(showLoading = false){
+  const token = ++bootToken;
+  if (recoveryMode) return passwordRecoveryView();
+  if (showLoading) loadingView();
+  try {
+    const { data: { session }, error: sessionError } = await sb.auth.getSession();
+    if (sessionError) throw sessionError;
+    if (token !== bootToken) return;
+    if (recoveryMode) return passwordRecoveryView();
+    if (!session) return authView('login');
+
+    const { data: p, error: profileError } = await sb.from('profiles').select('*').eq('id', session.user.id).single();
+    if (profileError) throw profileError;
+    if (token !== bootToken) return;
+    if (recoveryMode) return passwordRecoveryView();
+    S.p = p;
+    S.active = p.status === 'active' && (!p.expires_at || p.expires_at >= today());
+
+    const [tenants, payments] = await Promise.all([
+      sb.from('tenants').select('*').order('full_name'),
+      sb.from('payments').select('*').order('created_at')
+    ]);
+    if (tenants.error) throw tenants.error;
+    if (payments.error) throw payments.error;
+    if (token !== bootToken) return;
+    if (recoveryMode) return passwordRecoveryView();
+    S.t = tenants.data || [];
+    S.pay = payments.data || [];
+    view();
+  } catch (error) {
+    if (token !== bootToken) return;
+    if (recoveryMode) return passwordRecoveryView();
+    const code = error?.code ? ` (${error.code})` : '';
+    const detail = error?.message || 'Erreur inconnue.';
+    const message = error?.code === 'PGRST116'
+      ? 'Aucun profil n’est associé à ce compte. Vérifiez que le profil existe dans la table profiles.'
+      : `Chargement impossible${code} : ${detail}`;
+    authView('login', message);
+  }
+}
+sb.auth.onAuthStateChange(ev => {
+  if (ev === 'PASSWORD_RECOVERY') {
+    recoveryMode = true;
+    AuthUI.cleanAuthUrl();
+    passwordRecoveryView();
+    return;
+  }
+  if (ev === 'SIGNED_IN') AuthUI.cleanAuthUrl();
+  if (ev === 'SIGNED_IN' || ev === 'SIGNED_OUT') setTimeout(() => { void boot(true); }, 0);
+});
+boot(true);
+
+function view(){
+  if (!S.active) {
+    $('#app').innerHTML = `<div class="auth"><h1>Abonnement inactif</h1><p>Votre abonnement est expiré ou suspendu. Contactez l’administrateur du site pour le renouveler. Vos données sont conservées.</p><button id="lo">Se déconnecter</button></div>`;
+    $('#lo').onclick = () => sb.auth.signOut(); return;
+  }
+  const days = daysUntil(S.p.expires_at);
+  $('#app').innerHTML = `<header><div><b>${esc(S.p.company || S.p.full_name || 'Mon compte')}</b><br><span class="note">Abonnement ${esc(S.p.plan)}${S.p.expires_at ? ', valable jusqu’au ' + frDate(S.p.expires_at) : ''}</span></div>
+  <nav>${[['dash','Loyers du mois'],['ten','Locataires'],['set','Paramètres']].map(([k, l]) => `<button class="${S.tab == k ? 'on' : ''}" data-t="${k}">${l}</button>`).join('')}<button id="lo">Déconnexion</button></nav></header>
+  ${days !== null && days <= 7 ? `<p class="warn">Votre abonnement expire dans ${days} jour(s). Pensez à le renouveler.</p>` : ''}<main id="main"></main>`;
+  document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { S.tab = b.dataset.t; view(); });
+  $('#lo').onclick = () => sb.auth.signOut();
+  ({ dash, ten, set })[S.tab]();
+}
+
+/* ---------- Loyers du mois ---------- */
+function calc(t){
+  const due = +t.rent + +t.charges, ps = S.pay.filter(x => x.tenant_id == t.id && x.period == S.month);
+  const paid = ps.reduce((a, x) => a + +x.amount, 0), limit = S.month + '-' + String(t.due_day || 5).padStart(2, '0');
+  const st = due <= 0 || paid >= due ? 'Payé' : paid > 0 ? 'Partiel' : today() > limit ? 'En retard' : 'À venir';
+  return { due, paid, st, last: ps[ps.length - 1] };
+}
+const monthTenants = () => S.t.filter(t => t.active && (!t.lease_start || t.lease_start.slice(0, 7) <= S.month) && (!t.lease_end || t.lease_end.slice(0, 7) >= S.month) && (!S.building || t.building === S.building));
+function wa(t, msg){
+  const phone = (t.phone || '').replace(/\D/g, '');
+  if (!phone) { alert('Ajoutez un numéro de téléphone au locataire avant de le contacter sur WhatsApp.'); return; }
+  window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(msg), '_blank');
+}
+
+function dash(){
+  const all = monthTenants().map(t => ({ t, ...calc(t) })), rows = all.filter(r => !S.status || r.st === S.status);
+  const sum = k => all.reduce((a, r) => a + r[k], 0), cur = (S.t[0] || {}).currency;
+  const blds = [...new Set(S.t.map(t => t.building).filter(Boolean))];
+  $('#main').innerHTML = `
+  <div class="bar"><label>Mois<input type="month" id="fm" value="${S.month}"></label>
+  <label>Bâtiment<select id="fb"><option value="">Tous</option>${blds.map(b => `<option ${b === S.building ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></label>
+  <label>Statut<select id="fs"><option value="">Tous</option>${['Payé','Partiel','En retard','À venir'].map(s => `<option ${s === S.status ? 'selected' : ''}>${s}</option>`).join('')}</select></label></div>
+  <div class="kpis"><div class="kpi">Attendu<b>${fmt(sum('due'), cur)}</b></div><div class="kpi">Encaissé<b>${fmt(sum('paid'), cur)}</b></div>
+  <div class="kpi">Reste à percevoir<b>${fmt(Math.max(sum('due') - sum('paid'), 0), cur)}</b></div><div class="kpi">Locataires en retard<b>${all.filter(r => r.st === 'En retard').length}</b></div></div>
+  <div class="tw"><table><tr><th>Locataire</th><th>Logement</th><th>Échéance</th><th>Dû</th><th>Payé</th><th>Statut</th><th></th></tr>
+  ${rows.map(r => `<tr><td>${esc(r.t.full_name)}</td><td>${esc([r.t.building, r.t.unit].filter(Boolean).join(' - '))}</td><td>le ${r.t.due_day || 5}</td><td>${fmt(r.due, r.t.currency)}</td><td>${fmt(r.paid, r.t.currency)}</td>
+  <td><span class="b ${r.st.replace(/\s/g, '')}">${r.st}</span></td>
+  <td>${r.st !== 'Payé' ? `<button class="sm p" data-a="pay" data-id="${r.t.id}">Encaisser</button> <button class="sm" data-a="rel" data-id="${r.t.id}">Relancer</button>` : ''}${r.last ? ` <button class="sm" data-a="rec" data-id="${r.last.id}">Reçu</button>` : ''}</td></tr>`).join('')
+  || '<tr><td colspan="7">Aucun locataire pour ce filtre. Ajoutez vos locataires dans l’onglet Locataires.</td></tr>'}</table></div>`;
+  $('#fm').onchange = e => { S.month = e.target.value || S.month; dash(); };
+  $('#fb').onchange = e => { S.building = e.target.value; dash(); };
+  $('#fs').onchange = e => { S.status = e.target.value; dash(); };
+  $('#main').onclick = e => {
+    const b = e.target.closest('[data-a]'); if (!b) return; const id = b.dataset.id;
+    if (b.dataset.a === 'pay') payDlg(S.t.find(t => t.id == id));
+    if (b.dataset.a === 'rec') { const p = S.pay.find(x => x.id == id); recDlg(S.t.find(t => t.id == p.tenant_id), p); }
+    if (b.dataset.a === 'rel') { const t = S.t.find(x => x.id == id), c = calc(t);
+      wa(t, `Bonjour ${t.full_name}, petit rappel : le loyer de ${frMois(S.month)} (${fmt(c.due - c.paid, t.currency)} restant) n’a pas encore été réglé. Merci de régulariser dès que possible.`); }
+  };
+}
+
+function payDlg(t){
+  const c = calc(t), rest = Math.max(c.due - c.paid, 0);
+  openDlg(`<h3>Encaisser, ${esc(t.full_name)}</h3><p class="note">${frMois(S.month)} : dû ${fmt(c.due, t.currency)}, déjà payé ${fmt(c.paid, t.currency)}</p>
+  <div class="g"><label>Montant reçu<input id="pa" type="number" min="0.01" step="any" value="${rest}"></label><label>Date du paiement<input id="pd" type="date" value="${today()}"></label>
+  <label class="full">Mode de paiement<select id="pm"><option>Espèces</option><option>Mobile Money</option><option>Virement bancaire</option><option>Chèque</option></select></label></div>
+  <p id="pe" class="note"></p><div class="btns"><button class="p" id="ps">Enregistrer et créer le reçu</button><button id="px">Annuler</button></div>`);
+  $('#px').onclick = () => $('#dlg').close();
+  $('#ps').onclick = async () => {
+    const amount = Number($('#pa').value), paidOn = $('#pd').value, button = $('#ps');
+    if (!Number.isFinite(amount) || amount <= 0) { $('#pe').textContent = 'Saisissez un montant supérieur à zéro.'; return; }
+    if (!paidOn) { $('#pe').textContent = 'Choisissez la date du paiement.'; return; }
+    const row = { tenant_id: t.id, period: S.month, amount, paid_on: paidOn, method: $('#pm').value,
+      receipt_no: 'R-' + paidOn.slice(0, 4) + '-' + String(S.pay.length + 1).padStart(4, '0') };
+    button.disabled = true;
+    $('#pe').textContent = 'Enregistrement du paiement…';
+    try {
+      const { data, error } = await sb.from('payments').insert(row).select().single();
+      if (error) throw error;
+      S.pay.push(data); dash(); recDlg(t, data);
+    } catch (error) {
+      $('#pe').textContent = AuthUI.frenchAuthError(error);
+    } finally {
+      if (button.isConnected) button.disabled = false;
+    }
+  };
+}
+
+function recDlg(t, pay){
+  const due = +t.rent + +t.charges;
+  const paid = S.pay.filter(x => x.tenant_id == t.id && x.period == pay.period).reduce((sum, item) => sum + +item.amount, 0);
+  const rest = Math.max(due - paid, 0);
+  const partial = rest > 0;
+  const documentName = partial ? 'reçu de paiement partiel' : 'quittance de loyer';
+  const msg = `Bonjour ${t.full_name},\n\nVotre ${documentName} ${pay.receipt_no} pour ${frMois(pay.period)} (${fmt(pay.amount, t.currency)}) est jointe à ce message.${partial ? `\nReste à payer : ${fmt(rest, t.currency)}.` : ''}\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`;
+  openDlg(`<h3>Reçu ${esc(pay.receipt_no)}</h3><p>Paiement de ${fmt(pay.amount, t.currency)} pour ${esc(t.full_name)}.${partial ? ` Solde restant : ${fmt(rest, t.currency)}.` : ''}</p>
+  <div class="btns"><button class="p" id="r1">Télécharger le PDF</button><button id="r2">Envoyer par e-mail</button><button id="r3">Envoyer par WhatsApp</button><button id="r4">Fermer</button></div>
+  <p class="note">Téléchargez d’abord le PDF, puis joignez-le au message qui s’ouvre.</p><p id="pdf-error" class="note" role="status"></p>`);
+  $('#r1').onclick = async () => {
+    const button = $('#r1');
+    button.disabled = true;
+    try { await pdf(t, pay); }
+    catch (error) { $('#pdf-error').textContent = AuthUI.frenchAuthError(error); }
+    finally { button.disabled = false; }
+  };
+  $('#r2').onclick = () => {
+    if (!t.email) { alert('Ajoutez une adresse e-mail au locataire avant de lui envoyer le reçu.'); return; }
+    location.href = 'mailto:' + encodeURIComponent(t.email) + '?subject=' + encodeURIComponent((partial ? 'Reçu de paiement ' : 'Quittance de loyer ') + frMois(pay.period)) + '&body=' + encodeURIComponent(msg);
+  };
+  $('#r3').onclick = () => wa(t, msg);
+  $('#r4').onclick = () => $('#dlg').close();
+}
+
+/* ---------- Reçu PDF (logo + signatures) ---------- */
+const loadImg = src => new Promise((resolve, reject) => {
+  const image = new Image();
+  image.onload = () => resolve(image);
+  image.onerror = () => reject(new Error('Impossible de charger le logo ou la signature.'));
+  image.src = src;
+});
+async function pdf(t, pay){
+  const { jsPDF } = window.jspdf, d = new jsPDF(), p = S.p;
+  const put = async (src, x, y, mw, mh) => { const i = await loadImg(src), k = Math.min(mw / i.width, mh / i.height); d.addImage(src, 'PNG', x, y, i.width * k, i.height * k); };
+  const due = +t.rent + +t.charges;
+  const paidP = S.pay.filter(x => x.tenant_id == t.id && x.period == pay.period).reduce((a, x) => a + +x.amount, 0);
+  const rest = Math.max(due - paidP, 0);
+  const partial = rest > 0;
+  d.setTextColor(20);
+  if (p.logo_data) await put(p.logo_data, 20, 12, 50, 24);
+  else { d.setFont('helvetica', 'bold'); d.setFontSize(15); d.text(p.company || p.full_name || '', 20, 22); }
+  d.setFont('helvetica', 'normal'); d.setFontSize(9); d.setTextColor(90);
+  [p.logo_data ? (p.company || p.full_name) : '', p.address, p.phone].filter(Boolean).forEach((s, i) => d.text(String(s), 20, (p.logo_data ? 40 : 28) + i * 5));
+  d.setDrawColor(179, 38, 30); d.setTextColor(179, 38, 30); d.setLineWidth(.8); d.setFont('helvetica', 'bold'); d.setFontSize(14);
+  d.rect(150, 14, 40, 14); d.text(partial ? 'PARTIEL' : 'PAYÉ', 170, 23, { align: 'center' });
+  d.setTextColor(20); d.setFontSize(20); d.text(partial ? 'REÇU DE PAIEMENT' : 'QUITTANCE DE LOYER', 20, 62);
+  d.setFontSize(10); d.setFont('helvetica', 'normal'); d.setTextColor(90); d.text('N° ' + pay.receipt_no, 20, 69);
+  const rows = [['Locataire', t.full_name], ['Logement', [t.building, t.unit].filter(Boolean).join(' - ')], ['Période', frMois(pay.period)], ['Date du paiement', frDate(pay.paid_on)],
+    ['Mode de paiement', pay.method], ['Loyer', fmt(t.rent, t.currency)], ['Charges', fmt(t.charges, t.currency)]];
+  if (rest > 0) rows.push(['Reste à payer', fmt(rest, t.currency)]);
+  let y = 82; d.setFontSize(11);
+  rows.forEach(r => { d.setFont('helvetica', 'normal'); d.setTextColor(90); d.text(r[0], 20, y); d.setFont('helvetica', 'bold'); d.setTextColor(20); d.text(String(r[1] || '-'), 70, y); y += 8; });
+  y += 2; d.setDrawColor(20); d.setLineWidth(.6); d.line(20, y, 190, y); y += 9; d.setFontSize(14);
+  d.text('Montant reçu', 20, y); d.text(fmt(pay.amount, t.currency), 190, y, { align: 'right' }); y += 4; d.line(20, y, 190, y);
+  y += 10; d.setFont('helvetica', 'normal'); d.setFontSize(11);
+  const amountText = partial
+    ? `Reçu la somme de ${words(pay.amount)} ${t.currency || ''} au titre du loyer de ${frMois(pay.period)}. Solde restant : ${fmt(rest, t.currency)}.`
+    : `Quittance établie pour la somme de ${words(pay.amount)} ${t.currency || ''}.`;
+  const amountLines = d.splitTextToSize(amountText, 170);
+  d.text(amountLines, 20, y);
+  y += amountLines.length * 5 + 15; d.setFontSize(10); d.setTextColor(90);
+  d.text('Signature du propriétaire', 20, y); d.text('Signature du locataire', 115, y);
+  d.setDrawColor(150); d.setLineWidth(.3); d.rect(20, y + 3, 75, 32); d.rect(115, y + 3, 75, 32);
+  if (p.signature_data) await put(p.signature_data, 24, y + 6, 67, 26);
+  d.save(pay.receipt_no + '.pdf');
+}
+
+/* ---------- Locataires ---------- */
+const TF = [['full_name','Nom complet','text'],['phone','Téléphone WhatsApp (avec indicatif)','tel'],['email','E-mail','email'],['building','Bâtiment','text'],['unit','Logement (lot, appartement)','text'],
+  ['rent','Loyer','number'],['charges','Charges','number'],['currency','Devise','text'],['due_day','Jour d’échéance (1 à 28)','number'],['deposit','Caution versée','number'],
+  ['lease_start','Entrée dans les lieux','date'],['lease_end','Fin du bail','date'],['id_number','N° de pièce d’identité','text'],['emergency_contact','Personne à contacter en urgence','text']];
+
+function ten(){
+  const in60Date = new Date();
+  in60Date.setDate(in60Date.getDate() + 60);
+  const in60 = dateKey(in60Date);
+  $('#main').innerHTML = `<div class="bar"><button class="p" id="add">Ajouter un locataire</button></div>
+  <div class="tw"><table><tr><th>Locataire</th><th>Logement</th><th>Téléphone</th><th>Loyer + charges</th><th>Fin du bail</th><th>Caution</th><th></th></tr>
+  ${S.t.map(t => `<tr style="${t.active ? '' : 'opacity:.5'}"><td>${esc(t.full_name)}${t.active ? '' : ' (archivé)'}</td><td>${esc([t.building, t.unit].filter(Boolean).join(' - '))}</td><td>${esc(t.phone)}</td>
+  <td>${fmt(+t.rent + +t.charges, t.currency)}</td><td>${t.lease_end ? `<span class="${t.lease_end <= in60 ? 'Enretard' : ''}">${frDate(t.lease_end)}</span>` : '-'}</td><td>${fmt(t.deposit, t.currency)}</td>
+  <td><button class="sm" data-id="${t.id}">Modifier</button></td></tr>`).join('') || '<tr><td colspan="7">Aucun locataire. Cliquez sur « Ajouter un locataire ».</td></tr>'}</table></div>
+  <p class="note">Les fins de bail dans moins de 60 jours apparaissent en rouge.</p>`;
+  $('#add').onclick = () => tenDlg();
+  $('#main').onclick = e => { const b = e.target.closest('[data-id]'); if (b) tenDlg(S.t.find(t => t.id == b.dataset.id)); };
+}
+
+function tenDlg(t){
+  const isNew = !t; t = t || { currency: 'FCFA', due_day: 5, rent: 0, charges: 0, deposit: 0, active: true };
+  const blds = [...new Set(S.t.map(x => x.building).filter(Boolean))];
+  openDlg(`<h3>${isNew ? 'Nouveau locataire' : 'Modifier le locataire'}</h3><div class="g">
+  ${TF.map(([k, l, ty]) => `<label>${l}<input data-k="${k}" type="${ty}" ${ty === 'number' ? `step="${k === 'due_day' ? '1' : 'any'}" min="${k === 'due_day' ? '1' : '0'}" ${k === 'due_day' ? 'max="28"' : ''}` : ''} value="${esc(t[k])}" ${k === 'building' ? 'list="bl"' : ''}></label>`).join('')}
+  <label class="full">Notes<textarea data-k="notes" rows="2">${esc(t.notes)}</textarea></label>
+  <label class="full"><input type="checkbox" id="ta" ${t.active ? 'checked' : ''} style="width:auto"> Locataire actif (décochez pour l’archiver)</label></div>
+  <datalist id="bl">${blds.map(b => `<option value="${esc(b)}">`).join('')}</datalist>
+  <p id="pe" class="note"></p><div class="btns"><button class="p" id="ts">Enregistrer</button><button id="tx">Annuler</button></div>`);
+  $('#tx').onclick = () => $('#dlg').close();
+  $('#ts').onclick = async () => {
+    const o = {}; let validationMessage = '';
+    $('#dlg').querySelectorAll('[data-k]').forEach(i => {
+      const key = i.dataset.k, value = i.value.trim();
+      if (i.type !== 'number') { o[key] = value || null; return; }
+      if (!value && key === 'due_day') { o[key] = 5; return; }
+      const number = value ? Number(value) : 0;
+      if (!Number.isFinite(number) || number < 0) {
+        validationMessage = 'Les montants et le jour d’échéance doivent être des nombres positifs.';
+        return;
+      }
+      if (key === 'due_day' && (!Number.isInteger(number) || number < 1 || number > 28)) {
+        validationMessage = 'Le jour d’échéance doit être un nombre entier entre 1 et 28.';
+        return;
+      }
+      o[key] = number;
+    });
+    o.active = $('#ta').checked;
+    if (validationMessage) { $('#pe').textContent = validationMessage; return; }
+    if (!o.full_name) { $('#pe').textContent = 'Le nom est obligatoire.'; return; }
+    if (o.lease_start && o.lease_end && o.lease_end < o.lease_start) {
+      $('#pe').textContent = 'La fin du bail doit être postérieure à sa date de début.'; return;
+    }
+    const button = $('#ts'); button.disabled = true;
+    $('#pe').textContent = 'Enregistrement du locataire…';
+    try {
+      const query = isNew ? sb.from('tenants').insert(o) : sb.from('tenants').update(o).eq('id', t.id);
+      const { error } = await query.select('id').single();
+      if (error) throw error;
+      $('#dlg').close(); await boot();
+    } catch (error) {
+      $('#pe').textContent = AuthUI.frenchAuthError(error);
+    } finally {
+      if (button.isConnected) button.disabled = false;
+    }
+  };
+}
+
+/* ---------- Paramètres : entreprise, logo, signature ---------- */
+function img2data(file, max){
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file), image = new Image();
+    const cleanup = () => URL.revokeObjectURL(url);
+    image.onload = () => {
+      try {
+        const scale = Math.min(1, max / image.naturalWidth);
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('Impossible de traiter cette image.');
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/png'));
+      } catch (error) {
+        reject(error);
+      } finally {
+        cleanup();
+      }
+    };
+    image.onerror = () => { cleanup(); reject(new Error('Le fichier sélectionné ne peut pas être lu comme une image.')); };
+    image.src = url;
+  });
+}
+function set(){
+  const p = S.p; let L = p.logo_data, G = p.signature_data;
+  $('#main').innerHTML = `<div class="card"><h3>Mon entreprise (affichée sur les reçus)</h3><div class="g">
+  ${[['full_name','Nom complet'],['company','Nom de la société'],['phone','Téléphone'],['address','Adresse']].map(([k, l]) => `<label>${l}<input data-k="${k}" value="${esc(p[k])}"></label>`).join('')}
+  <div><label>Logo (PNG, JPG ou WebP, 5 Mo maximum)<input type="file" accept="image/png,image/jpeg,image/webp" id="fl"></label><img id="pl" class="prev" ${L ? `src="${esc(L)}"` : 'hidden'} alt="Logo"><button class="sm" id="rl">Retirer le logo</button></div>
+  <div><label>Signature (PNG, JPG ou WebP, 5 Mo maximum)<input type="file" accept="image/png,image/jpeg,image/webp" id="fg"></label><img id="pg" class="prev" ${G ? `src="${esc(G)}"` : 'hidden'} alt="Signature"><button class="sm" id="rg">Retirer la signature</button></div></div>
+  <div class="btns"><button class="p" id="ss">Enregistrer</button></div><p id="pe" class="note"></p></div>`;
+  const wire = (inp, prev, rm, setter) => {
+    $(inp).onchange = async e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      if (file.size > 5 * 1024 * 1024) { $('#pe').textContent = 'Le fichier doit faire 5 Mo ou moins.'; e.target.value = ''; return; }
+      try {
+        const data = await img2data(file, 400);
+        setter(data); $(prev).src = data; $(prev).hidden = false; $('#pe').textContent = '';
+      } catch (error) {
+        $('#pe').textContent = AuthUI.frenchAuthError(error);
+      }
+    };
+    $(rm).onclick = () => { setter(null); $(prev).hidden = true; };
+  };
+  wire('#fl', '#pl', '#rl', v => L = v); wire('#fg', '#pg', '#rg', v => G = v);
+  $('#ss').onclick = async () => {
+    const o = { logo_data: L, signature_data: G }; document.querySelectorAll('[data-k]').forEach(i => o[i.dataset.k] = i.value.trim() || null);
+    const button = $('#ss'); button.disabled = true; $('#pe').textContent = 'Enregistrement des paramètres…';
+    try {
+      const { error } = await sb.from('profiles').update(o).eq('id', S.p.id).select('id').single();
+      if (error) throw error;
+      Object.assign(S.p, o); $('#pe').textContent = 'Paramètres enregistrés.';
+    } catch (error) {
+      $('#pe').textContent = AuthUI.frenchAuthError(error);
+    } finally {
+      button.disabled = false;
+    }
+  };
+}
+</script>
+</body>
+</html>
