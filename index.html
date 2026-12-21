@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gestion des loyers</title>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20261220-6">
+<link rel="stylesheet" href="style.css?v=20261220-7">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.0/dist/umd/supabase.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="config.js"></script>
@@ -19,7 +19,7 @@ const $ = s => document.querySelector(s);
 const sb = supabase.createClient(CFG.URL, CFG.KEY);
 const dateKey = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const today = () => dateKey(new Date());
-const S = { tab: 'dash', month: today().slice(0, 7), building: '', status: '', t: [], pay: [] };
+const S = { tab: 'dash', month: today().slice(0, 7), building: '', status: '', t: [], pay: [], rentHistory: [] };
 let authMode = 'login', authEmail = '', recoveryMode = false;
 let bootToken = 0;
 let locationAuthError = AuthUI.errorFromLocation();
@@ -27,6 +27,7 @@ if (locationAuthError) AuthUI.cleanAuthUrl();
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt = (n, d) => Number(n || 0).toLocaleString('fr-FR').replace(/[\u202f\u00a0]/g, ' ') + ' ' + (d || '');
 const fmtHtml = (n, d) => esc(fmt(n, d));
+const isCancelled = payment => Boolean(payment.cancelled_at);
 const frDate = s => s ? new Date(s + 'T12:00:00').toLocaleDateString('fr-FR', {day:'numeric', month:'long', year:'numeric'}) : '-';
 const frMois = s => s ? new Date(s + '-01T12:00:00').toLocaleDateString('fr-FR', {month:'long', year:'numeric'}) : '-';
 const authRedirectTo = () => window.location.protocol === 'file:' ? null : window.location.origin + window.location.pathname;
@@ -235,6 +236,18 @@ function passwordRecoveryView(){
 function loadingView(message = 'Vérification de votre session…'){
   $('#app').innerHTML = `<div class="auth"><h1>Gestion des loyers</h1><p class="auth-message auth-message-info" role="status">${esc(message)}</p></div>`;
 }
+async function loadAllRows(table, orderBy){
+  const pageSize = 1000, rows = [];
+  for (let from = 0; ; from += pageSize) {
+    let query = sb.from(table).select('*');
+    for (const column of orderBy) query = query.order(column, { ascending: true });
+    const { data, error } = await query.range(from, from + pageSize - 1);
+    if (error) throw error;
+    const page = data || [];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+}
 async function boot(showLoading = false){
   const token = ++bootToken;
   if (recoveryMode) return passwordRecoveryView();
@@ -253,16 +266,22 @@ async function boot(showLoading = false){
     S.p = p;
     S.active = p.status === 'active' && (!p.expires_at || p.expires_at >= today());
 
-    const [tenants, payments] = await Promise.all([
-      sb.from('tenants').select('*').order('full_name'),
-      sb.from('payments').select('*').order('created_at')
+    const [tenants, payments, rentHistory] = await Promise.all([
+      loadAllRows('tenants', ['created_at', 'id']),
+      loadAllRows('payments', ['created_at', 'id']),
+      loadAllRows('tenant_rent_history', ['tenant_id', 'effective_month', 'id'])
     ]);
-    if (tenants.error) throw tenants.error;
-    if (payments.error) throw payments.error;
     if (token !== bootToken) return;
     if (recoveryMode) return passwordRecoveryView();
-    S.t = tenants.data || [];
-    S.pay = payments.data || [];
+    S.t = tenants;
+    S.pay = payments;
+    S.rentHistory = rentHistory;
+    S.rentHistoryByTenant = new Map();
+    for (const rate of rentHistory) {
+      const rates = S.rentHistoryByTenant.get(rate.tenant_id) || [];
+      rates.push(rate);
+      S.rentHistoryByTenant.set(rate.tenant_id, rates);
+    }
     view();
   } catch (error) {
     if (token !== bootToken) return;
@@ -303,12 +322,23 @@ function view(){
 
 /* ---------- Loyers du mois ---------- */
 function calc(t){
-  const due = +t.rent + +t.charges, ps = S.pay.filter(x => x.tenant_id == t.id && x.period == S.month);
+  const rate = rentFor(t, S.month);
+  const due = +rate.rent + +rate.charges;
+  const ps = S.pay.filter(x => x.tenant_id == t.id && x.period == S.month && !isCancelled(x));
   const paid = ps.reduce((a, x) => a + +x.amount, 0), limit = S.month + '-' + String(t.due_day || 5).padStart(2, '0');
   const st = due <= 0 || paid >= due ? 'Payé' : paid > 0 ? 'Partiel' : today() > limit ? 'En retard' : 'À venir';
-  return { due, paid, st, last: ps[ps.length - 1] };
+  return { due, paid, st, last: ps[ps.length - 1], rate };
 }
-const monthTenants = () => S.t.filter(t => t.active && (!t.lease_start || t.lease_start.slice(0, 7) <= S.month) && (!t.lease_end || t.lease_end.slice(0, 7) >= S.month) && (!S.building || t.building === S.building));
+function rentFor(t, period){
+  const rates = S.rentHistoryByTenant?.get(t.id) || [];
+  let selected = null;
+  for (const rate of rates) {
+    if (rate.effective_month.slice(0, 7) > period) break;
+    selected = rate;
+  }
+  return selected || t;
+}
+const monthTenants = () => S.t.filter(t => (!t.archived_at || t.archived_at.slice(0, 7) >= S.month) && (!t.lease_start || t.lease_start.slice(0, 7) <= S.month) && (!t.lease_end || t.lease_end.slice(0, 7) >= S.month) && (!S.building || t.building === S.building));
 function wa(t, msg, feedbackSelector){
   const phone = (t.phone || '').replace(/\D/g, '');
   if (!phone) {
@@ -320,10 +350,20 @@ function wa(t, msg, feedbackSelector){
 
 function dash(){
   const all = monthTenants().map(t => ({ t, ...calc(t) })), rows = all.filter(r => !S.status || r.st === S.status);
+  const payments = S.pay.slice().sort((a, b) => (b.created_at || '').localeCompare(a.created_at || '') || b.id.localeCompare(a.id));
+  const paymentHistory = payments.map(payment => {
+    const tenant = S.t.find(t => t.id === payment.tenant_id);
+    const rate = tenant ? rentFor(tenant, payment.period) : {};
+    const cancelled = isCancelled(payment);
+    return `<tr><td>${frDate(payment.paid_on)}</td><td>${esc(tenant?.full_name || 'Locataire introuvable')}</td>
+      <td>${esc(frMois(payment.period))}</td><td>${fmtHtml(payment.amount, rate.currency)}</td>
+      <td>${esc(payment.receipt_no)}</td><td>${cancelled ? 'Annulé' : 'Enregistré'}${cancelled ? `<br><span class="note">${esc(payment.cancel_reason)}</span>` : ''}</td>
+      <td>${cancelled ? '' : `<button class="sm" data-payment-action="receipt" data-id="${esc(payment.id)}">Reçu</button> <button class="sm" data-payment-action="cancel" data-id="${esc(payment.id)}">Annuler le paiement</button>`}</td></tr>`;
+  }).join('') || '<tr><td colspan="7">Aucun paiement enregistré.</td></tr>';
   const totals = amount => {
     const byCurrency = new Map();
     all.forEach(row => {
-      const currency = row.t.currency || '';
+      const currency = row.rate.currency || '';
       byCurrency.set(currency, (byCurrency.get(currency) || 0) + amount(row));
     });
     if (!byCurrency.size) return '0';
@@ -338,25 +378,37 @@ function dash(){
   <div class="kpis"><div class="kpi">Attendu<b class="kpi-totals">${totals(row => row.due)}</b></div><div class="kpi">Encaissé<b class="kpi-totals">${totals(row => row.paid)}</b></div>
   <div class="kpi">Reste à percevoir<b class="kpi-totals">${totals(row => Math.max(row.due - row.paid, 0))}</b></div><div class="kpi">Locataires en retard<b>${all.filter(r => r.st === 'En retard').length}</b></div></div>
   <div class="tw"><table><tr><th>Locataire</th><th>Logement</th><th>Échéance</th><th>Dû</th><th>Payé</th><th>Statut</th><th></th></tr>
-  ${rows.map(r => `<tr><td>${esc(r.t.full_name)}</td><td>${esc([r.t.building, r.t.unit].filter(Boolean).join(' - '))}</td><td>le ${r.t.due_day || 5}</td><td>${fmtHtml(r.due, r.t.currency)}</td><td>${fmtHtml(r.paid, r.t.currency)}</td>
+  ${rows.map(r => `<tr><td>${esc(r.t.full_name)}</td><td>${esc([r.t.building, r.t.unit].filter(Boolean).join(' - '))}</td><td>le ${r.t.due_day || 5}</td><td>${fmtHtml(r.due, r.rate.currency)}</td><td>${fmtHtml(r.paid, r.rate.currency)}</td>
   <td><span class="b ${r.st.replace(/\s/g, '')}">${r.st}</span></td>
   <td>${r.st !== 'Payé' ? `<button class="sm p" data-a="pay" data-id="${r.t.id}">Encaisser</button> <button class="sm" data-a="rel" data-id="${r.t.id}">Relancer</button>` : ''}${r.last ? ` <button class="sm" data-a="rec" data-id="${r.last.id}">Reçu</button>` : ''}</td></tr>`).join('')
-  || '<tr><td colspan="7">Aucun locataire pour ce filtre. Ajoutez vos locataires dans l’onglet Locataires.</td></tr>'}</table></div>`;
+  || '<tr><td colspan="7">Aucun locataire pour ce filtre. Ajoutez vos locataires dans l’onglet Locataires.</td></tr>'}</table></div>
+  <details class="card payment-history"><summary>Historique des paiements (${payments.length})</summary>
+    <div class="tw"><table><tr><th>Date</th><th>Locataire</th><th>Période</th><th>Montant</th><th>N° de reçu</th><th>État / motif</th><th>Actions</th></tr>${paymentHistory}</table></div>
+  </details>`;
   $('#fm').onchange = e => { S.month = e.target.value || S.month; dash(); };
   $('#fb').onchange = e => { S.building = e.target.value; dash(); };
   $('#fs').onchange = e => { S.status = e.target.value; dash(); };
   $('#main').onclick = e => {
+    const paymentButton = e.target.closest('[data-payment-action]');
+    if (paymentButton) {
+      const payment = S.pay.find(item => item.id === paymentButton.dataset.id);
+      if (!payment) return;
+      const tenant = S.t.find(item => item.id === payment.tenant_id);
+      if (paymentButton.dataset.paymentAction === 'cancel') cancelPaymentDlg(payment);
+      if (paymentButton.dataset.paymentAction === 'receipt' && tenant && !isCancelled(payment)) recDlg(tenant, payment);
+      return;
+    }
     const b = e.target.closest('[data-a]'); if (!b) return; const id = b.dataset.id;
     if (b.dataset.a === 'pay') payDlg(S.t.find(t => t.id == id));
     if (b.dataset.a === 'rec') { const p = S.pay.find(x => x.id == id); recDlg(S.t.find(t => t.id == p.tenant_id), p); }
     if (b.dataset.a === 'rel') { const t = S.t.find(x => x.id == id), c = calc(t);
-      wa(t, `Bonjour ${t.full_name}, petit rappel : le loyer de ${frMois(S.month)} (${fmt(Math.max(c.due - c.paid, 0), t.currency)} restant) n’a pas encore été réglé. Merci de régulariser dès que possible.`, '#dashboard-message'); }
+      wa(t, `Bonjour ${t.full_name}, petit rappel : le loyer de ${frMois(S.month)} (${fmt(Math.max(c.due - c.paid, 0), c.rate.currency)} restant) n’a pas encore été réglé. Merci de régulariser dès que possible.`, '#dashboard-message'); }
   };
 }
 
 function payDlg(t){
   const c = calc(t), rest = Math.max(c.due - c.paid, 0);
-  openDlg(`<h3>Encaisser, ${esc(t.full_name)}</h3><p class="note">${frMois(S.month)} : dû ${fmtHtml(c.due, t.currency)}, déjà payé ${fmtHtml(c.paid, t.currency)}</p>
+  openDlg(`<h3>Encaisser, ${esc(t.full_name)}</h3><p class="note">${frMois(S.month)} : dû ${fmtHtml(c.due, c.rate.currency)}, déjà payé ${fmtHtml(c.paid, c.rate.currency)}</p>
   <div class="g"><label>Montant reçu<input id="pa" type="number" min="0.01" step="any" value="${rest}"></label><label>Date du paiement<input id="pd" type="date" value="${today()}"></label>
   <label class="full">Mode de paiement<select id="pm"><option>Espèces</option><option>Mobile Money</option><option>Virement bancaire</option><option>Chèque</option></select></label></div>
   <p id="pe" class="auth-message" role="status" hidden></p><div class="btns"><button class="p" id="ps">Enregistrer et créer le reçu</button><button id="px">Annuler</button></div>`);
@@ -365,8 +417,7 @@ function payDlg(t){
     const amount = Number($('#pa').value), paidOn = $('#pd').value, button = $('#ps');
     if (!Number.isFinite(amount) || amount <= 0) { AuthUI.showMessage($('#pe'), 'Saisissez un montant supérieur à zéro.', 'error'); return; }
     if (!paidOn) { AuthUI.showMessage($('#pe'), 'Choisissez la date du paiement.', 'error'); return; }
-    const row = { tenant_id: t.id, period: S.month, amount, paid_on: paidOn, method: $('#pm').value,
-      receipt_no: 'R-' + paidOn.slice(0, 4) + '-' + String(S.pay.length + 1).padStart(4, '0') };
+    const row = { tenant_id: t.id, period: S.month, amount, paid_on: paidOn, method: $('#pm').value };
     button.disabled = true;
     AuthUI.showMessage($('#pe'), 'Enregistrement du paiement…', 'info');
     try {
@@ -381,15 +432,54 @@ function payDlg(t){
   };
 }
 
+function cancelPaymentDlg(payment){
+  if (isCancelled(payment)) return;
+  openDlg(`<h3 id="cancel-title">Annuler le paiement ${esc(payment.receipt_no)}</h3>
+    <p>Le paiement sera conservé dans l’historique, mais ne comptera plus dans le loyer ni dans les reçus.</p>
+    <label for="cancel-reason">Motif obligatoire</label>
+    <textarea id="cancel-reason" rows="3" maxlength="500" required></textarea>
+    <p id="cancel-error" class="auth-message" role="status" hidden></p>
+    <div class="btns"><button id="cancel-back">Retour</button><button class="p" id="cancel-submit">Confirmer l’annulation</button></div>`);
+  const dialog = $('#dlg'), reasonInput = $('#cancel-reason'), button = $('#cancel-submit');
+  dialog.setAttribute('aria-labelledby', 'cancel-title');
+  $('#cancel-back').onclick = () => dialog.close();
+  button.onclick = async () => {
+    const reason = reasonInput.value.trim();
+    if (!reason) {
+      AuthUI.showMessage($('#cancel-error'), 'Saisissez le motif de l’annulation.', 'error');
+      reasonInput.focus();
+      return;
+    }
+    button.disabled = true;
+    AuthUI.showMessage($('#cancel-error'), 'Annulation du paiement…', 'info');
+    try {
+      const { error } = await sb.rpc('cancel_payment', {
+        p_payment_id: payment.id,
+        p_reason: reason
+      });
+      if (error) throw error;
+      payment.cancelled_at = new Date().toISOString();
+      payment.cancel_reason = reason;
+      dialog.close();
+      dash();
+    } catch (error) {
+      AuthUI.showMessage($('#cancel-error'), AuthUI.frenchAuthError(error), 'error');
+      button.disabled = false;
+    }
+  };
+}
+
 function recDlg(t, pay){
-  const due = +t.rent + +t.charges;
-  const paid = S.pay.filter(x => x.tenant_id == t.id && x.period == pay.period).reduce((sum, item) => sum + +item.amount, 0);
+  if (isCancelled(pay)) return;
+  const rate = rentFor(t, pay.period), due = +rate.rent + +rate.charges;
+  const currency = rate.currency;
+  const paid = S.pay.filter(x => x.tenant_id == t.id && x.period == pay.period && !isCancelled(x)).reduce((sum, item) => sum + +item.amount, 0);
   const rest = Math.max(due - paid, 0);
   const partial = rest > 0;
   const msg = partial
-    ? `Bonjour ${t.full_name},\n\nVotre reçu de paiement ${pay.receipt_no} pour ${frMois(pay.period)} (${fmt(pay.amount, t.currency)}) est joint à ce message.\nReste à payer : ${fmt(rest, t.currency)}.\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`
-    : `Bonjour ${t.full_name},\n\nVotre quittance de loyer ${pay.receipt_no} pour ${frMois(pay.period)} est jointe à ce message. Total payé pour la période : ${fmt(paid, t.currency)}.\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`;
-  openDlg(`<h3>Reçu ${esc(pay.receipt_no)}</h3><p>Paiement de ${fmtHtml(pay.amount, t.currency)} pour ${esc(t.full_name)}.${partial ? ` Solde restant : ${fmtHtml(rest, t.currency)}.` : ` Total payé pour la période : ${fmtHtml(paid, t.currency)}.`}</p>
+    ? `Bonjour ${t.full_name},\n\nVotre reçu de paiement ${pay.receipt_no} pour ${frMois(pay.period)} (${fmt(pay.amount, currency)}) est joint à ce message.\nReste à payer : ${fmt(rest, currency)}.\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`
+    : `Bonjour ${t.full_name},\n\nVotre quittance de loyer ${pay.receipt_no} pour ${frMois(pay.period)} est jointe à ce message. Total payé pour la période : ${fmt(paid, currency)}.\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`;
+  openDlg(`<h3>Reçu ${esc(pay.receipt_no)}</h3><p>Paiement de ${fmtHtml(pay.amount, currency)} pour ${esc(t.full_name)}.${partial ? ` Solde restant : ${fmtHtml(rest, currency)}.` : ` Total payé pour la période : ${fmtHtml(paid, currency)}.`}</p>
   <div class="btns"><button class="p" id="r1">Télécharger le PDF</button><button id="r2">Envoyer par e-mail</button><button id="r3">Envoyer par WhatsApp</button><button id="r4">Fermer</button></div>
   <p class="note">Téléchargez d’abord le PDF, puis joignez-le au message qui s’ouvre.</p><p id="receipt-error" class="auth-message" role="status" hidden></p>`);
   $('#r1').onclick = async () => {
@@ -415,10 +505,12 @@ const loadImg = src => new Promise((resolve, reject) => {
   image.src = src;
 });
 async function pdf(t, pay){
+  if (isCancelled(pay)) throw new Error('Un paiement annulé ne peut pas produire de reçu.');
   const { jsPDF } = window.jspdf, d = new jsPDF(), p = S.p;
   const put = async (src, x, y, mw, mh) => { const i = await loadImg(src), k = Math.min(mw / i.width, mh / i.height); d.addImage(src, 'PNG', x, y, i.width * k, i.height * k); };
-  const due = +t.rent + +t.charges;
-  const paidP = S.pay.filter(x => x.tenant_id == t.id && x.period == pay.period).reduce((a, x) => a + +x.amount, 0);
+  const rate = rentFor(t, pay.period), currency = rate.currency;
+  const due = +rate.rent + +rate.charges;
+  const paidP = S.pay.filter(x => x.tenant_id == t.id && x.period == pay.period && !isCancelled(x)).reduce((a, x) => a + +x.amount, 0);
   const rest = Math.max(due - paidP, 0);
   const partial = rest > 0;
   d.setTextColor(20);
@@ -431,18 +523,18 @@ async function pdf(t, pay){
   d.setTextColor(20); d.setFontSize(20); d.text(partial ? 'REÇU DE PAIEMENT' : 'QUITTANCE DE LOYER', 20, 62);
   d.setFontSize(10); d.setFont('helvetica', 'normal'); d.setTextColor(90); d.text('N° ' + pay.receipt_no, 20, 69);
   const rows = [['Locataire', t.full_name], ['Logement', [t.building, t.unit].filter(Boolean).join(' - ')], ['Période', frMois(pay.period)], ['Date du paiement', frDate(pay.paid_on)],
-    ['Mode de paiement', pay.method], ['Loyer', fmt(t.rent, t.currency)], ['Charges', fmt(t.charges, t.currency)]];
-  rows.push(['Total payé pour la période', fmt(paidP, t.currency)]);
-  if (rest > 0) rows.push(['Reste à payer', fmt(rest, t.currency)]);
-  else if (paidP > due) rows.push(['Trop-perçu', fmt(paidP - due, t.currency)]);
+    ['Mode de paiement', pay.method], ['Loyer', fmt(rate.rent, currency)], ['Charges', fmt(rate.charges, currency)]];
+  rows.push(['Total payé pour la période', fmt(paidP, currency)]);
+  if (rest > 0) rows.push(['Reste à payer', fmt(rest, currency)]);
+  else if (paidP > due) rows.push(['Trop-perçu', fmt(paidP - due, currency)]);
   let y = 82; d.setFontSize(11);
   rows.forEach(r => { d.setFont('helvetica', 'normal'); d.setTextColor(90); d.text(r[0], 20, y); d.setFont('helvetica', 'bold'); d.setTextColor(20); d.text(String(r[1] || '-'), 70, y); y += 8; });
   y += 2; d.setDrawColor(20); d.setLineWidth(.6); d.line(20, y, 190, y); y += 9; d.setFontSize(14);
-  d.text('Paiement reçu ce jour', 20, y); d.text(fmt(pay.amount, t.currency), 190, y, { align: 'right' }); y += 4; d.line(20, y, 190, y);
+  d.text('Paiement reçu ce jour', 20, y); d.text(fmt(pay.amount, currency), 190, y, { align: 'right' }); y += 4; d.line(20, y, 190, y);
   y += 10; d.setFont('helvetica', 'normal'); d.setFontSize(11);
   const amountText = partial
-    ? `Reçu la somme de ${words(pay.amount)} ${t.currency || ''} au titre du loyer de ${frMois(pay.period)}. Solde restant : ${fmt(rest, t.currency)}.`
-    : `Quittance établie pour le loyer et les charges de ${frMois(pay.period)}, soit ${words(due)} ${t.currency || ''}. Total payé : ${fmt(paidP, t.currency)}.${paidP > due ? ` Trop-perçu : ${fmt(paidP - due, t.currency)}.` : ''}`;
+    ? `Reçu la somme de ${words(pay.amount)} ${currency || ''} au titre du loyer de ${frMois(pay.period)}. Solde restant : ${fmt(rest, currency)}.`
+    : `Quittance établie pour le loyer et les charges de ${frMois(pay.period)}, soit ${words(due)} ${currency || ''}. Total payé : ${fmt(paidP, currency)}.${paidP > due ? ` Trop-perçu : ${fmt(paidP - due, currency)}.` : ''}`;
   const amountLines = d.splitTextToSize(amountText, 170);
   d.text(amountLines, 20, y);
   y += amountLines.length * 5 + 15; d.setFontSize(10); d.setTextColor(90);
@@ -464,7 +556,7 @@ function ten(){
   $('#main').innerHTML = `<div class="bar"><button class="p" id="add">Ajouter un locataire</button></div>
   <div class="tw"><table><tr><th>Locataire</th><th>Logement</th><th>Téléphone</th><th>Loyer + charges</th><th>Fin du bail</th><th>Caution</th><th></th></tr>
   ${S.t.map(t => `<tr style="${t.active ? '' : 'opacity:.5'}"><td>${esc(t.full_name)}${t.active ? '' : ' (archivé)'}</td><td>${esc([t.building, t.unit].filter(Boolean).join(' - '))}</td><td>${esc(t.phone)}</td>
-  <td>${fmtHtml(+t.rent + +t.charges, t.currency)}</td><td>${t.lease_end ? `<span class="${t.lease_end <= in60 ? 'Enretard' : ''}">${frDate(t.lease_end)}</span>` : '-'}</td><td>${fmtHtml(t.deposit, t.currency)}</td>
+  <td>${fmtHtml(+rentFor(t, today().slice(0, 7)).rent + +rentFor(t, today().slice(0, 7)).charges, rentFor(t, today().slice(0, 7)).currency)}</td><td>${t.lease_end ? `<span class="${t.lease_end <= in60 ? 'Enretard' : ''}">${frDate(t.lease_end)}</span>` : '-'}</td><td>${fmtHtml(t.deposit, t.currency)}</td>
   <td><button class="sm" data-id="${t.id}">Modifier</button></td></tr>`).join('') || '<tr><td colspan="7">Aucun locataire. Cliquez sur « Ajouter un locataire ».</td></tr>'}</table></div>
   <p class="note">Les fins de bail dans moins de 60 jours apparaissent en rouge.</p>`;
   $('#add').onclick = () => tenDlg();
@@ -474,8 +566,13 @@ function ten(){
 function tenDlg(t){
   const isNew = !t; t = t || { currency: 'FCFA', due_day: 5, rent: 0, charges: 0, deposit: 0, active: true };
   const blds = [...new Set(S.t.map(x => x.building).filter(Boolean))];
+  const currentMonth = today().slice(0, 7);
+  const storedEffectiveMonth = (t.rent_effective_month || currentMonth + '-01').slice(0, 7);
+  const effectiveMonth = storedEffectiveMonth < currentMonth ? currentMonth : storedEffectiveMonth;
   openDlg(`<h3>${isNew ? 'Nouveau locataire' : 'Modifier le locataire'}</h3><div class="g">
   ${TF.map(([k, l, ty]) => `<label>${l}<input data-k="${k}" type="${ty}" ${ty === 'number' ? `step="${k === 'due_day' ? '1' : 'any'}" min="${k === 'due_day' ? '1' : '0'}" ${k === 'due_day' ? 'max="28"' : ''}` : ''} value="${esc(t[k])}" ${k === 'building' ? 'list="bl"' : ''}></label>`).join('')}
+  <label class="full">Mois d’effet du loyer et des charges<input id="rent-effective-month" type="month" value="${esc(effectiveMonth)}"></label>
+  <p class="note full">Un changement ne s’applique qu’à partir du mois choisi. Les mois passés ne peuvent pas être modifiés.</p>
   <label class="full">Notes<textarea data-k="notes" rows="2">${esc(t.notes)}</textarea></label>
   <label class="full"><input type="checkbox" id="ta" ${t.active ? 'checked' : ''} style="width:auto"> Locataire actif (décochez pour l’archiver)</label></div>
   <datalist id="bl">${blds.map(b => `<option value="${esc(b)}">`).join('')}</datalist>
@@ -499,6 +596,13 @@ function tenDlg(t){
       o[key] = number;
     });
     o.active = $('#ta').checked;
+    const effectiveMonth = $('#rent-effective-month').value;
+    if (!effectiveMonth) { AuthUI.showMessage($('#pe'), 'Choisissez le mois d’effet du loyer.', 'error'); return; }
+    if (effectiveMonth < today().slice(0, 7)) {
+      AuthUI.showMessage($('#pe'), 'Le mois d’effet ne peut pas être antérieur au mois en cours.', 'error'); return;
+    }
+    o.rent_effective_month = effectiveMonth + '-01';
+    o.archived_at = o.active ? null : t.archived_at || today();
     if (validationMessage) { AuthUI.showMessage($('#pe'), validationMessage, 'error'); return; }
     if (!o.full_name) { AuthUI.showMessage($('#pe'), 'Le nom est obligatoire.', 'error'); return; }
     if (o.lease_start && o.lease_end && o.lease_end < o.lease_start) {

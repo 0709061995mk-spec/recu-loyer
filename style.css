@@ -351,6 +351,7 @@ dialog::backdrop { background: rgb(23 37 33 / 48%); }
 }
 
 .auth-resend { border-color: var(--line); }
+.payment-history summary { cursor: pointer; font-weight: 700; }
 
 @keyframes auth-spinner { to { transform: rotate(360deg); } }
 
