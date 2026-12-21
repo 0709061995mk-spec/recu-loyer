@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Gestion des loyers</title>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20261220-3">
+<link rel="stylesheet" href="style.css?v=20261220-6">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.0/dist/umd/supabase.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="config.js"></script>
@@ -26,6 +26,7 @@ let locationAuthError = AuthUI.errorFromLocation();
 if (locationAuthError) AuthUI.cleanAuthUrl();
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt = (n, d) => Number(n || 0).toLocaleString('fr-FR').replace(/[\u202f\u00a0]/g, ' ') + ' ' + (d || '');
+const fmtHtml = (n, d) => esc(fmt(n, d));
 const frDate = s => s ? new Date(s + 'T12:00:00').toLocaleDateString('fr-FR', {day:'numeric', month:'long', year:'numeric'}) : '-';
 const frMois = s => s ? new Date(s + '-01T12:00:00').toLocaleDateString('fr-FR', {month:'long', year:'numeric'}) : '-';
 const authRedirectTo = () => window.location.protocol === 'file:' ? null : window.location.origin + window.location.pathname;
@@ -37,7 +38,43 @@ const daysUntil = s => {
   const current = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
   return Math.round((target - current) / 864e5);
 };
-const openDlg = html => { $('#dlg').innerHTML = html; $('#dlg').showModal(); };
+const openDlg = html => {
+  const dialog = $('#dlg');
+  dialog.removeAttribute('aria-labelledby');
+  dialog.removeAttribute('aria-describedby');
+  dialog.innerHTML = html;
+  if (!dialog.open) dialog.showModal();
+  dialog.querySelector('button, input, select, textarea')?.focus();
+};
+function confirmSignOut(){
+  openDlg(`<h3 id="logout-title">Confirmer la déconnexion</h3>
+  <p id="logout-description">Vous devrez vous reconnecter pour accéder à votre espace.</p>
+  <p id="logout-message" class="auth-message" role="status" hidden></p>
+  <div class="btns"><button id="logout-cancel">Annuler</button><button class="p" id="logout-confirm">Se déconnecter</button></div>`);
+  const dialog = $('#dlg'), confirm = $('#logout-confirm');
+  dialog.setAttribute('aria-labelledby', 'logout-title');
+  dialog.setAttribute('aria-describedby', 'logout-description');
+  dialog.onkeydown = event => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    if (!confirm.disabled) dialog.close();
+  };
+  $('#logout-cancel').onclick = () => dialog.close();
+  confirm.onclick = async () => {
+    confirm.disabled = true;
+    confirm.textContent = 'Déconnexion…';
+    AuthUI.showMessage($('#logout-message'), 'Déconnexion en cours…', 'info');
+    try {
+      const { error } = await sb.auth.signOut();
+      if (error) throw error;
+      dialog.close();
+    } catch (error) {
+      AuthUI.showMessage($('#logout-message'), AuthUI.frenchAuthError(error), 'error');
+      confirm.disabled = false;
+      confirm.textContent = 'Se déconnecter';
+    }
+  };
+}
 
 /* ---------- Montant en lettres ---------- */
 const U = ['zéro','un','deux','trois','quatre','cinq','six','sept','huit','neuf','dix','onze','douze','treize','quatorze','quinze','seize','dix-sept','dix-huit','dix-neuf'];
@@ -253,14 +290,14 @@ boot(true);
 function view(){
   if (!S.active) {
     $('#app').innerHTML = `<div class="auth"><h1>Abonnement inactif</h1><p>Votre abonnement est expiré ou suspendu. Contactez l’administrateur du site pour le renouveler. Vos données sont conservées.</p><button id="lo">Se déconnecter</button></div>`;
-    $('#lo').onclick = () => sb.auth.signOut(); return;
+    $('#lo').onclick = confirmSignOut; return;
   }
   const days = daysUntil(S.p.expires_at);
-  $('#app').innerHTML = `<header><div><b>${esc(S.p.company || S.p.full_name || 'Mon compte')}</b><br><span class="note">Abonnement ${esc(S.p.plan)}${S.p.expires_at ? ', valable jusqu’au ' + frDate(S.p.expires_at) : ''}</span></div>
+  $('#app').innerHTML = `<header><div><h1 class="account-name">${esc(S.p.company || S.p.full_name || 'Mon compte')}</h1><span class="note">Abonnement ${esc(S.p.plan)}${S.p.expires_at ? ', valable jusqu’au ' + frDate(S.p.expires_at) : ''}</span></div>
   <nav>${[['dash','Loyers du mois'],['ten','Locataires'],['set','Paramètres']].map(([k, l]) => `<button class="${S.tab == k ? 'on' : ''}" data-t="${k}">${l}</button>`).join('')}<button id="lo">Déconnexion</button></nav></header>
   ${days !== null && days <= 7 ? `<p class="warn">Votre abonnement expire dans ${days} jour(s). Pensez à le renouveler.</p>` : ''}<main id="main"></main>`;
   document.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { S.tab = b.dataset.t; view(); });
-  $('#lo').onclick = () => sb.auth.signOut();
+  $('#lo').onclick = confirmSignOut;
   ({ dash, ten, set })[S.tab]();
 }
 
@@ -272,24 +309,36 @@ function calc(t){
   return { due, paid, st, last: ps[ps.length - 1] };
 }
 const monthTenants = () => S.t.filter(t => t.active && (!t.lease_start || t.lease_start.slice(0, 7) <= S.month) && (!t.lease_end || t.lease_end.slice(0, 7) >= S.month) && (!S.building || t.building === S.building));
-function wa(t, msg){
+function wa(t, msg, feedbackSelector){
   const phone = (t.phone || '').replace(/\D/g, '');
-  if (!phone) { alert('Ajoutez un numéro de téléphone au locataire avant de le contacter sur WhatsApp.'); return; }
-  window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(msg), '_blank');
+  if (!phone) {
+    AuthUI.showMessage($(feedbackSelector), 'Ajoutez un numéro de téléphone au locataire avant de le contacter sur WhatsApp.', 'error');
+    return;
+  }
+  window.open('https://wa.me/' + phone + '?text=' + encodeURIComponent(msg), '_blank', 'noopener,noreferrer');
 }
 
 function dash(){
   const all = monthTenants().map(t => ({ t, ...calc(t) })), rows = all.filter(r => !S.status || r.st === S.status);
-  const sum = k => all.reduce((a, r) => a + r[k], 0), cur = (S.t[0] || {}).currency;
+  const totals = amount => {
+    const byCurrency = new Map();
+    all.forEach(row => {
+      const currency = row.t.currency || '';
+      byCurrency.set(currency, (byCurrency.get(currency) || 0) + amount(row));
+    });
+    if (!byCurrency.size) return '0';
+    return [...byCurrency].map(([currency, value]) => `<span>${fmtHtml(value, currency).trim()}</span>`).join('');
+  };
   const blds = [...new Set(S.t.map(t => t.building).filter(Boolean))];
   $('#main').innerHTML = `
-  <div class="bar"><label>Mois<input type="month" id="fm" value="${S.month}"></label>
+  <div class="bar"><label>Mois<input type="month" id="fm" lang="fr" value="${S.month}"></label>
   <label>Bâtiment<select id="fb"><option value="">Tous</option>${blds.map(b => `<option ${b === S.building ? 'selected' : ''}>${esc(b)}</option>`).join('')}</select></label>
   <label>Statut<select id="fs"><option value="">Tous</option>${['Payé','Partiel','En retard','À venir'].map(s => `<option ${s === S.status ? 'selected' : ''}>${s}</option>`).join('')}</select></label></div>
-  <div class="kpis"><div class="kpi">Attendu<b>${fmt(sum('due'), cur)}</b></div><div class="kpi">Encaissé<b>${fmt(sum('paid'), cur)}</b></div>
-  <div class="kpi">Reste à percevoir<b>${fmt(Math.max(sum('due') - sum('paid'), 0), cur)}</b></div><div class="kpi">Locataires en retard<b>${all.filter(r => r.st === 'En retard').length}</b></div></div>
+  <p id="dashboard-message" class="auth-message" role="status" hidden></p>
+  <div class="kpis"><div class="kpi">Attendu<b class="kpi-totals">${totals(row => row.due)}</b></div><div class="kpi">Encaissé<b class="kpi-totals">${totals(row => row.paid)}</b></div>
+  <div class="kpi">Reste à percevoir<b class="kpi-totals">${totals(row => Math.max(row.due - row.paid, 0))}</b></div><div class="kpi">Locataires en retard<b>${all.filter(r => r.st === 'En retard').length}</b></div></div>
   <div class="tw"><table><tr><th>Locataire</th><th>Logement</th><th>Échéance</th><th>Dû</th><th>Payé</th><th>Statut</th><th></th></tr>
-  ${rows.map(r => `<tr><td>${esc(r.t.full_name)}</td><td>${esc([r.t.building, r.t.unit].filter(Boolean).join(' - '))}</td><td>le ${r.t.due_day || 5}</td><td>${fmt(r.due, r.t.currency)}</td><td>${fmt(r.paid, r.t.currency)}</td>
+  ${rows.map(r => `<tr><td>${esc(r.t.full_name)}</td><td>${esc([r.t.building, r.t.unit].filter(Boolean).join(' - '))}</td><td>le ${r.t.due_day || 5}</td><td>${fmtHtml(r.due, r.t.currency)}</td><td>${fmtHtml(r.paid, r.t.currency)}</td>
   <td><span class="b ${r.st.replace(/\s/g, '')}">${r.st}</span></td>
   <td>${r.st !== 'Payé' ? `<button class="sm p" data-a="pay" data-id="${r.t.id}">Encaisser</button> <button class="sm" data-a="rel" data-id="${r.t.id}">Relancer</button>` : ''}${r.last ? ` <button class="sm" data-a="rec" data-id="${r.last.id}">Reçu</button>` : ''}</td></tr>`).join('')
   || '<tr><td colspan="7">Aucun locataire pour ce filtre. Ajoutez vos locataires dans l’onglet Locataires.</td></tr>'}</table></div>`;
@@ -301,31 +350,31 @@ function dash(){
     if (b.dataset.a === 'pay') payDlg(S.t.find(t => t.id == id));
     if (b.dataset.a === 'rec') { const p = S.pay.find(x => x.id == id); recDlg(S.t.find(t => t.id == p.tenant_id), p); }
     if (b.dataset.a === 'rel') { const t = S.t.find(x => x.id == id), c = calc(t);
-      wa(t, `Bonjour ${t.full_name}, petit rappel : le loyer de ${frMois(S.month)} (${fmt(c.due - c.paid, t.currency)} restant) n’a pas encore été réglé. Merci de régulariser dès que possible.`); }
+      wa(t, `Bonjour ${t.full_name}, petit rappel : le loyer de ${frMois(S.month)} (${fmt(Math.max(c.due - c.paid, 0), t.currency)} restant) n’a pas encore été réglé. Merci de régulariser dès que possible.`, '#dashboard-message'); }
   };
 }
 
 function payDlg(t){
   const c = calc(t), rest = Math.max(c.due - c.paid, 0);
-  openDlg(`<h3>Encaisser, ${esc(t.full_name)}</h3><p class="note">${frMois(S.month)} : dû ${fmt(c.due, t.currency)}, déjà payé ${fmt(c.paid, t.currency)}</p>
+  openDlg(`<h3>Encaisser, ${esc(t.full_name)}</h3><p class="note">${frMois(S.month)} : dû ${fmtHtml(c.due, t.currency)}, déjà payé ${fmtHtml(c.paid, t.currency)}</p>
   <div class="g"><label>Montant reçu<input id="pa" type="number" min="0.01" step="any" value="${rest}"></label><label>Date du paiement<input id="pd" type="date" value="${today()}"></label>
   <label class="full">Mode de paiement<select id="pm"><option>Espèces</option><option>Mobile Money</option><option>Virement bancaire</option><option>Chèque</option></select></label></div>
-  <p id="pe" class="note"></p><div class="btns"><button class="p" id="ps">Enregistrer et créer le reçu</button><button id="px">Annuler</button></div>`);
+  <p id="pe" class="auth-message" role="status" hidden></p><div class="btns"><button class="p" id="ps">Enregistrer et créer le reçu</button><button id="px">Annuler</button></div>`);
   $('#px').onclick = () => $('#dlg').close();
   $('#ps').onclick = async () => {
     const amount = Number($('#pa').value), paidOn = $('#pd').value, button = $('#ps');
-    if (!Number.isFinite(amount) || amount <= 0) { $('#pe').textContent = 'Saisissez un montant supérieur à zéro.'; return; }
-    if (!paidOn) { $('#pe').textContent = 'Choisissez la date du paiement.'; return; }
+    if (!Number.isFinite(amount) || amount <= 0) { AuthUI.showMessage($('#pe'), 'Saisissez un montant supérieur à zéro.', 'error'); return; }
+    if (!paidOn) { AuthUI.showMessage($('#pe'), 'Choisissez la date du paiement.', 'error'); return; }
     const row = { tenant_id: t.id, period: S.month, amount, paid_on: paidOn, method: $('#pm').value,
       receipt_no: 'R-' + paidOn.slice(0, 4) + '-' + String(S.pay.length + 1).padStart(4, '0') };
     button.disabled = true;
-    $('#pe').textContent = 'Enregistrement du paiement…';
+    AuthUI.showMessage($('#pe'), 'Enregistrement du paiement…', 'info');
     try {
       const { data, error } = await sb.from('payments').insert(row).select().single();
       if (error) throw error;
       S.pay.push(data); dash(); recDlg(t, data);
     } catch (error) {
-      $('#pe').textContent = AuthUI.frenchAuthError(error);
+      if ($('#pe')) AuthUI.showMessage($('#pe'), AuthUI.frenchAuthError(error), 'error');
     } finally {
       if (button.isConnected) button.disabled = false;
     }
@@ -337,23 +386,24 @@ function recDlg(t, pay){
   const paid = S.pay.filter(x => x.tenant_id == t.id && x.period == pay.period).reduce((sum, item) => sum + +item.amount, 0);
   const rest = Math.max(due - paid, 0);
   const partial = rest > 0;
-  const documentName = partial ? 'reçu de paiement partiel' : 'quittance de loyer';
-  const msg = `Bonjour ${t.full_name},\n\nVotre ${documentName} ${pay.receipt_no} pour ${frMois(pay.period)} (${fmt(pay.amount, t.currency)}) est jointe à ce message.${partial ? `\nReste à payer : ${fmt(rest, t.currency)}.` : ''}\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`;
-  openDlg(`<h3>Reçu ${esc(pay.receipt_no)}</h3><p>Paiement de ${fmt(pay.amount, t.currency)} pour ${esc(t.full_name)}.${partial ? ` Solde restant : ${fmt(rest, t.currency)}.` : ''}</p>
+  const msg = partial
+    ? `Bonjour ${t.full_name},\n\nVotre reçu de paiement ${pay.receipt_no} pour ${frMois(pay.period)} (${fmt(pay.amount, t.currency)}) est joint à ce message.\nReste à payer : ${fmt(rest, t.currency)}.\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`
+    : `Bonjour ${t.full_name},\n\nVotre quittance de loyer ${pay.receipt_no} pour ${frMois(pay.period)} est jointe à ce message. Total payé pour la période : ${fmt(paid, t.currency)}.\n\nMerci pour votre paiement.\n${S.p.company || S.p.full_name || ''}`;
+  openDlg(`<h3>Reçu ${esc(pay.receipt_no)}</h3><p>Paiement de ${fmtHtml(pay.amount, t.currency)} pour ${esc(t.full_name)}.${partial ? ` Solde restant : ${fmtHtml(rest, t.currency)}.` : ` Total payé pour la période : ${fmtHtml(paid, t.currency)}.`}</p>
   <div class="btns"><button class="p" id="r1">Télécharger le PDF</button><button id="r2">Envoyer par e-mail</button><button id="r3">Envoyer par WhatsApp</button><button id="r4">Fermer</button></div>
-  <p class="note">Téléchargez d’abord le PDF, puis joignez-le au message qui s’ouvre.</p><p id="pdf-error" class="note" role="status"></p>`);
+  <p class="note">Téléchargez d’abord le PDF, puis joignez-le au message qui s’ouvre.</p><p id="receipt-error" class="auth-message" role="status" hidden></p>`);
   $('#r1').onclick = async () => {
     const button = $('#r1');
     button.disabled = true;
     try { await pdf(t, pay); }
-    catch (error) { $('#pdf-error').textContent = AuthUI.frenchAuthError(error); }
+    catch (error) { AuthUI.showMessage($('#receipt-error'), AuthUI.frenchAuthError(error), 'error'); }
     finally { button.disabled = false; }
   };
   $('#r2').onclick = () => {
-    if (!t.email) { alert('Ajoutez une adresse e-mail au locataire avant de lui envoyer le reçu.'); return; }
+    if (!t.email) { AuthUI.showMessage($('#receipt-error'), 'Ajoutez une adresse e-mail au locataire avant de lui envoyer le reçu.', 'error'); return; }
     location.href = 'mailto:' + encodeURIComponent(t.email) + '?subject=' + encodeURIComponent((partial ? 'Reçu de paiement ' : 'Quittance de loyer ') + frMois(pay.period)) + '&body=' + encodeURIComponent(msg);
   };
-  $('#r3').onclick = () => wa(t, msg);
+  $('#r3').onclick = () => wa(t, msg, '#receipt-error');
   $('#r4').onclick = () => $('#dlg').close();
 }
 
@@ -382,15 +432,17 @@ async function pdf(t, pay){
   d.setFontSize(10); d.setFont('helvetica', 'normal'); d.setTextColor(90); d.text('N° ' + pay.receipt_no, 20, 69);
   const rows = [['Locataire', t.full_name], ['Logement', [t.building, t.unit].filter(Boolean).join(' - ')], ['Période', frMois(pay.period)], ['Date du paiement', frDate(pay.paid_on)],
     ['Mode de paiement', pay.method], ['Loyer', fmt(t.rent, t.currency)], ['Charges', fmt(t.charges, t.currency)]];
+  rows.push(['Total payé pour la période', fmt(paidP, t.currency)]);
   if (rest > 0) rows.push(['Reste à payer', fmt(rest, t.currency)]);
+  else if (paidP > due) rows.push(['Trop-perçu', fmt(paidP - due, t.currency)]);
   let y = 82; d.setFontSize(11);
   rows.forEach(r => { d.setFont('helvetica', 'normal'); d.setTextColor(90); d.text(r[0], 20, y); d.setFont('helvetica', 'bold'); d.setTextColor(20); d.text(String(r[1] || '-'), 70, y); y += 8; });
   y += 2; d.setDrawColor(20); d.setLineWidth(.6); d.line(20, y, 190, y); y += 9; d.setFontSize(14);
-  d.text('Montant reçu', 20, y); d.text(fmt(pay.amount, t.currency), 190, y, { align: 'right' }); y += 4; d.line(20, y, 190, y);
+  d.text('Paiement reçu ce jour', 20, y); d.text(fmt(pay.amount, t.currency), 190, y, { align: 'right' }); y += 4; d.line(20, y, 190, y);
   y += 10; d.setFont('helvetica', 'normal'); d.setFontSize(11);
   const amountText = partial
     ? `Reçu la somme de ${words(pay.amount)} ${t.currency || ''} au titre du loyer de ${frMois(pay.period)}. Solde restant : ${fmt(rest, t.currency)}.`
-    : `Quittance établie pour la somme de ${words(pay.amount)} ${t.currency || ''}.`;
+    : `Quittance établie pour le loyer et les charges de ${frMois(pay.period)}, soit ${words(due)} ${t.currency || ''}. Total payé : ${fmt(paidP, t.currency)}.${paidP > due ? ` Trop-perçu : ${fmt(paidP - due, t.currency)}.` : ''}`;
   const amountLines = d.splitTextToSize(amountText, 170);
   d.text(amountLines, 20, y);
   y += amountLines.length * 5 + 15; d.setFontSize(10); d.setTextColor(90);
@@ -412,7 +464,7 @@ function ten(){
   $('#main').innerHTML = `<div class="bar"><button class="p" id="add">Ajouter un locataire</button></div>
   <div class="tw"><table><tr><th>Locataire</th><th>Logement</th><th>Téléphone</th><th>Loyer + charges</th><th>Fin du bail</th><th>Caution</th><th></th></tr>
   ${S.t.map(t => `<tr style="${t.active ? '' : 'opacity:.5'}"><td>${esc(t.full_name)}${t.active ? '' : ' (archivé)'}</td><td>${esc([t.building, t.unit].filter(Boolean).join(' - '))}</td><td>${esc(t.phone)}</td>
-  <td>${fmt(+t.rent + +t.charges, t.currency)}</td><td>${t.lease_end ? `<span class="${t.lease_end <= in60 ? 'Enretard' : ''}">${frDate(t.lease_end)}</span>` : '-'}</td><td>${fmt(t.deposit, t.currency)}</td>
+  <td>${fmtHtml(+t.rent + +t.charges, t.currency)}</td><td>${t.lease_end ? `<span class="${t.lease_end <= in60 ? 'Enretard' : ''}">${frDate(t.lease_end)}</span>` : '-'}</td><td>${fmtHtml(t.deposit, t.currency)}</td>
   <td><button class="sm" data-id="${t.id}">Modifier</button></td></tr>`).join('') || '<tr><td colspan="7">Aucun locataire. Cliquez sur « Ajouter un locataire ».</td></tr>'}</table></div>
   <p class="note">Les fins de bail dans moins de 60 jours apparaissent en rouge.</p>`;
   $('#add').onclick = () => tenDlg();
@@ -427,7 +479,7 @@ function tenDlg(t){
   <label class="full">Notes<textarea data-k="notes" rows="2">${esc(t.notes)}</textarea></label>
   <label class="full"><input type="checkbox" id="ta" ${t.active ? 'checked' : ''} style="width:auto"> Locataire actif (décochez pour l’archiver)</label></div>
   <datalist id="bl">${blds.map(b => `<option value="${esc(b)}">`).join('')}</datalist>
-  <p id="pe" class="note"></p><div class="btns"><button class="p" id="ts">Enregistrer</button><button id="tx">Annuler</button></div>`);
+  <p id="pe" class="auth-message" role="status" hidden></p><div class="btns"><button class="p" id="ts">Enregistrer</button><button id="tx">Annuler</button></div>`);
   $('#tx').onclick = () => $('#dlg').close();
   $('#ts').onclick = async () => {
     const o = {}; let validationMessage = '';
@@ -447,22 +499,23 @@ function tenDlg(t){
       o[key] = number;
     });
     o.active = $('#ta').checked;
-    if (validationMessage) { $('#pe').textContent = validationMessage; return; }
-    if (!o.full_name) { $('#pe').textContent = 'Le nom est obligatoire.'; return; }
+    if (validationMessage) { AuthUI.showMessage($('#pe'), validationMessage, 'error'); return; }
+    if (!o.full_name) { AuthUI.showMessage($('#pe'), 'Le nom est obligatoire.', 'error'); return; }
     if (o.lease_start && o.lease_end && o.lease_end < o.lease_start) {
-      $('#pe').textContent = 'La fin du bail doit être postérieure à sa date de début.'; return;
+      AuthUI.showMessage($('#pe'), 'La fin du bail doit être postérieure à sa date de début.', 'error'); return;
     }
     const button = $('#ts'); button.disabled = true;
-    $('#pe').textContent = 'Enregistrement du locataire…';
+    button.textContent = 'Enregistrement…';
+    AuthUI.showMessage($('#pe'), 'Enregistrement du locataire…', 'info');
     try {
       const query = isNew ? sb.from('tenants').insert(o) : sb.from('tenants').update(o).eq('id', t.id);
       const { error } = await query.select('id').single();
       if (error) throw error;
       $('#dlg').close(); await boot();
     } catch (error) {
-      $('#pe').textContent = AuthUI.frenchAuthError(error);
+      AuthUI.showMessage($('#pe'), AuthUI.frenchAuthError(error), 'error');
     } finally {
-      if (button.isConnected) button.disabled = false;
+      if (button.isConnected) { button.disabled = false; button.textContent = 'Enregistrer'; }
     }
   };
 }
@@ -474,7 +527,7 @@ function img2data(file, max){
     const cleanup = () => URL.revokeObjectURL(url);
     image.onload = () => {
       try {
-        const scale = Math.min(1, max / image.naturalWidth);
+        const scale = Math.min(1, max / Math.max(image.naturalWidth, image.naturalHeight));
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
         canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
@@ -498,17 +551,17 @@ function set(){
   ${[['full_name','Nom complet'],['company','Nom de la société'],['phone','Téléphone'],['address','Adresse']].map(([k, l]) => `<label>${l}<input data-k="${k}" value="${esc(p[k])}"></label>`).join('')}
   <div><label>Logo (PNG, JPG ou WebP, 5 Mo maximum)<input type="file" accept="image/png,image/jpeg,image/webp" id="fl"></label><img id="pl" class="prev" ${L ? `src="${esc(L)}"` : 'hidden'} alt="Logo"><button class="sm" id="rl">Retirer le logo</button></div>
   <div><label>Signature (PNG, JPG ou WebP, 5 Mo maximum)<input type="file" accept="image/png,image/jpeg,image/webp" id="fg"></label><img id="pg" class="prev" ${G ? `src="${esc(G)}"` : 'hidden'} alt="Signature"><button class="sm" id="rg">Retirer la signature</button></div></div>
-  <div class="btns"><button class="p" id="ss">Enregistrer</button></div><p id="pe" class="note"></p></div>`;
+  <div class="btns"><button class="p" id="ss">Enregistrer</button></div><p id="pe" class="auth-message" role="status" hidden></p></div>`;
   const wire = (inp, prev, rm, setter) => {
     $(inp).onchange = async e => {
       const file = e.target.files[0];
       if (!file) return;
-      if (file.size > 5 * 1024 * 1024) { $('#pe').textContent = 'Le fichier doit faire 5 Mo ou moins.'; e.target.value = ''; return; }
+      if (file.size > 5 * 1024 * 1024) { AuthUI.showMessage($('#pe'), 'Le fichier doit faire 5 Mo ou moins.', 'error'); e.target.value = ''; return; }
       try {
         const data = await img2data(file, 400);
-        setter(data); $(prev).src = data; $(prev).hidden = false; $('#pe').textContent = '';
+        setter(data); $(prev).src = data; $(prev).hidden = false; AuthUI.showMessage($('#pe'), '', 'info');
       } catch (error) {
-        $('#pe').textContent = AuthUI.frenchAuthError(error);
+        AuthUI.showMessage($('#pe'), AuthUI.frenchAuthError(error), 'error');
       }
     };
     $(rm).onclick = () => { setter(null); $(prev).hidden = true; };
@@ -516,15 +569,16 @@ function set(){
   wire('#fl', '#pl', '#rl', v => L = v); wire('#fg', '#pg', '#rg', v => G = v);
   $('#ss').onclick = async () => {
     const o = { logo_data: L, signature_data: G }; document.querySelectorAll('[data-k]').forEach(i => o[i.dataset.k] = i.value.trim() || null);
-    const button = $('#ss'); button.disabled = true; $('#pe').textContent = 'Enregistrement des paramètres…';
+    const button = $('#ss'); button.disabled = true; button.textContent = 'Enregistrement…';
+    AuthUI.showMessage($('#pe'), 'Enregistrement des paramètres…', 'info');
     try {
       const { error } = await sb.from('profiles').update(o).eq('id', S.p.id).select('id').single();
       if (error) throw error;
-      Object.assign(S.p, o); $('#pe').textContent = 'Paramètres enregistrés.';
+      Object.assign(S.p, o); AuthUI.showMessage($('#pe'), 'Paramètres enregistrés.', 'success');
     } catch (error) {
-      $('#pe').textContent = AuthUI.frenchAuthError(error);
+      AuthUI.showMessage($('#pe'), AuthUI.frenchAuthError(error), 'error');
     } finally {
-      button.disabled = false;
+      button.disabled = false; button.textContent = 'Enregistrer';
     }
   };
 }

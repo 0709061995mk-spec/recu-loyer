@@ -5,13 +5,19 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Administration</title>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="style.css?v=20261220-3">
+<link rel="stylesheet" href="style.css?v=20261220-6">
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.0/dist/umd/supabase.js"></script>
 <script src="config.js"></script>
 <script src="auth-ui.js"></script>
 </head>
 <body>
 <div id="app"></div>
+<dialog id="logout-dialog" aria-labelledby="logout-title" aria-describedby="logout-description">
+  <h2 id="logout-title">Confirmer la déconnexion</h2>
+  <p id="logout-description">Vous devrez vous reconnecter pour accéder à l’administration.</p>
+  <p id="logout-message" class="auth-message" role="status" hidden></p>
+  <div class="btns"><button id="logout-cancel">Annuler</button><button class="p" id="logout-confirm">Se déconnecter</button></div>
+</dialog>
 <script>
 const $ = s => document.querySelector(s);
 const sb = supabase.createClient(CFG.URL, CFG.KEY);
@@ -22,11 +28,12 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const fr = s => s ? new Date(s + 'T12:00:00').toLocaleDateString('fr-FR') : '-';
 let rows = [], q = '';
 let bootToken = 0;
+let updating = false;
 
 const state = p => p.status !== 'active' ? 'Suspendu' : (p.expires_at && p.expires_at < today() ? 'Expiré' : 'Actif');
 
 function login(msg){
-  $('#app').innerHTML = `<div class="auth"><h1>Administration</h1>
+  $('#app').innerHTML = `<div class="auth"><h1>Administration</h1><p class="note">Gérez les comptes propriétaires et leurs abonnements.</p>
     <form id="admin-login" novalidate>
       <label for="e">E-mail</label><input id="e" type="email" autocomplete="email">
       ${AuthUI.passwordField('w', 'Mot de passe', 'current-password')}
@@ -49,6 +56,40 @@ function login(msg){
   };
 }
 
+function confirmSignOut(){
+  const dialog = $('#logout-dialog'), message = $('#logout-message'), confirm = $('#logout-confirm');
+  confirm.disabled = false;
+  confirm.textContent = 'Se déconnecter';
+  AuthUI.showMessage(message, '', 'info');
+  dialog.addEventListener('close', () => {
+    confirm.disabled = false;
+    confirm.textContent = 'Se déconnecter';
+    AuthUI.showMessage(message, '', 'info');
+  }, { once: true });
+  dialog.onkeydown = event => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    if (!confirm.disabled) dialog.close();
+  };
+  dialog.showModal();
+  $('#logout-cancel').focus();
+  $('#logout-cancel').onclick = () => dialog.close();
+  confirm.onclick = async () => {
+    confirm.disabled = true;
+    confirm.textContent = 'Déconnexion…';
+    AuthUI.showMessage(message, 'Déconnexion en cours…', 'info');
+    try {
+      const { error } = await sb.auth.signOut();
+      if (error) throw error;
+      dialog.close();
+    } catch (error) {
+      AuthUI.showMessage(message, AuthUI.frenchAuthError(error), 'error');
+      confirm.disabled = false;
+      confirm.textContent = 'Se déconnecter';
+    }
+  };
+}
+
 async function boot(){
   const token = ++bootToken;
   try {
@@ -61,7 +102,9 @@ async function boot(){
     if (profileError) throw profileError;
     if (!me || !me.is_admin) { await sb.auth.signOut(); return login('Accès réservé à l’administrateur.'); }
 
-    const { data, error: listError } = await sb.from('profiles').select('*').order('created_at', { ascending: false });
+    const { data, error: listError } = await sb.from('profiles')
+      .select('id,full_name,company,email,phone,created_at,plan,status,expires_at')
+      .order('created_at', { ascending: false });
     if (listError) throw listError;
     if (token !== bootToken) return;
     rows = data || []; draw();
@@ -79,15 +122,23 @@ sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_IN' || ev === 'SIGNED_OUT')
 boot();
 
 async function upd(id, patch){
+  if (updating) return;
   const current = rows.find(r => r.id === id);
   if (!current) return;
   const p = { ...current, ...patch };
+  updating = true;
+  document.querySelectorAll('[data-f],[data-a]').forEach(control => { control.disabled = true; });
+  AuthUI.showMessage($('#admin-message'), 'Mise à jour de l’abonnement…', 'info');
   try {
     const { error } = await sb.rpc('admin_set_subscription', { p_user: id, p_status: p.status, p_plan: p.plan, p_expires: p.expires_at });
     if (error) throw error;
     Object.assign(current, patch); draw();
   } catch (error) {
-    alert(AuthUI.frenchAuthError(error));
+    draw();
+    AuthUI.showMessage($('#admin-message'), AuthUI.frenchAuthError(error), 'error');
+  } finally {
+    updating = false;
+    document.querySelectorAll('[data-f],[data-a]').forEach(control => { control.disabled = false; });
   }
 }
 function addMonths(p, n){
@@ -112,16 +163,17 @@ function draw(){
   $('#app').innerHTML = `<header><h1>Propriétaires inscrits</h1><nav><button id="lo">Déconnexion</button></nav></header><main>
   <div class="kpis"><div class="kpi">Inscrits<b>${rows.length}</b></div><div class="kpi">Actifs<b>${c('Actif')}</b></div><div class="kpi">Expirent sous 7 jours<b>${soon}</b></div><div class="kpi">Expirés<b>${c('Expiré')}</b></div><div class="kpi">Suspendus<b>${c('Suspendu')}</b></div></div>
   <div class="bar"><label>Rechercher<input id="q" value="${esc(q)}" placeholder="Nom, société ou e-mail"></label></div>
+  <p id="admin-message" class="auth-message" role="status" hidden></p>
   <div class="tw"><table><tr><th>Propriétaire</th><th>Téléphone</th><th>Inscrit le</th><th>Formule</th><th>Statut</th><th>Expire le</th><th>Actions</th></tr>
   ${list.map(p => `<tr><td>${esc(p.full_name || '-')}${p.company ? '<br><span class="note">' + esc(p.company) + '</span>' : ''}<br><span class="note">${esc(p.email)}</span></td>
   <td>${esc(p.phone || '-')}</td>
   <td>${fr(p.created_at && p.created_at.slice(0, 10))}</td>
-  <td><select data-id="${p.id}" data-f="plan">${['essai', 'mensuel', 'annuel'].map(x => `<option ${x === p.plan ? 'selected' : ''}>${x}</option>`).join('')}</select></td>
+  <td><select data-id="${p.id}" data-f="plan" aria-label="Formule de ${esc(p.full_name || p.email)}">${['essai', 'mensuel', 'annuel'].map(x => `<option ${x === p.plan ? 'selected' : ''}>${x}</option>`).join('')}</select></td>
   <td><span class="b ${state(p)}">${state(p)}</span></td>
-  <td><input type="date" data-id="${p.id}" data-f="expires_at" value="${p.expires_at || ''}"></td>
+  <td><input type="date" data-id="${p.id}" data-f="expires_at" aria-label="Date d’expiration de ${esc(p.full_name || p.email)}" value="${p.expires_at || ''}"></td>
   <td><div class="btns" style="margin:0"><button class="sm p" data-id="${p.id}" data-a="m1">+1 mois</button><button class="sm p" data-id="${p.id}" data-a="m12">+12 mois</button>
   <button class="sm" data-id="${p.id}" data-a="tog">${p.status === 'active' ? 'Suspendre' : 'Réactiver'}</button></div></td></tr>`).join('') || '<tr><td colspan="7">Aucun résultat.</td></tr>'}</table></div></main>`;
-  $('#lo').onclick = () => sb.auth.signOut();
+  $('#lo').onclick = confirmSignOut;
   $('#q').oninput = e => { q = e.target.value; const pos = q.length; draw(); const i = $('#q'); i.focus(); i.setSelectionRange(pos, pos); };
   document.querySelectorAll('[data-f]').forEach(el => el.onchange = () => upd(el.dataset.id, { [el.dataset.f]: el.value || null }));
   document.querySelectorAll('[data-a]').forEach(b => b.onclick = () => {
