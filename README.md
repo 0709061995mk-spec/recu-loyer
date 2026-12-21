@@ -1,4 +1,4 @@
-# Gestion des loyers
+# recu-loyer
 
 Application web légère en HTML, CSS et JavaScript, avec Supabase pour l’authentification et les données. Aucun outil de compilation n’est nécessaire.
 
